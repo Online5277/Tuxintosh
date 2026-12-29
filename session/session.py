@@ -768,21 +768,39 @@ def handle_asus(action):
             pass
         return 1
     if action == 'rog-center':
-        caches = HOME / '.local/share/Apfelkern/root/Users/darwin/Library/Caches/Apfelkern'
-        app_bundle = HOME / '.local/share/Apfelkern/root/Applications/ROG Control Center.app'
+        mac_root = HOME / '.local/share/Apfelkern/root'
+        caches = mac_root / 'Users/darwin/Library/Caches/Apfelkern'
+        app_bundle = mac_root / 'Applications/ROG Control Center.app'
         if caches.is_dir() and app_bundle.is_dir():
-            import struct
+            import plistlib, struct
+            portal_id = ''
+            has_window = False
+            with contextlib.suppress(OSError, ValueError):
+                info = plistlib.loads((app_bundle / 'Contents/Info.plist').read_bytes())
+                cid = info.get('ApfelkernClientIndex')
+                if isinstance(cid, int) and cid > 0:
+                    portal_id = str(cid)
+            if portal_id:
+                portal_dir = mac_root / 'Library/Application Support/Apfelkern/LinuxApps' / portal_id
+                with contextlib.suppress(OSError):
+                    has_window = any(
+                        e.name.startswith('win-') and e.name.endswith('.json') and e.is_file(follow_symlinks=False)
+                        for e in os.scandir(portal_dir)
+                    )
+            verb = 'toggle' if has_window else 'reopen'
+            payload = f'{verb}:{portal_id}:/Applications/ROG Control Center.app\n'.encode('utf-8')
             tmp = caches / f'.host-launch-{os.getpid()}'
             try:
                 fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
                 try:
                     with contextlib.suppress(OSError):
                         os.setxattr(fd, 'user.idroid.owner', struct.pack('<II', 501, 20))
-                    os.write(fd, b'/Applications/ROG Control Center.app\n')
+                    os.write(fd, payload)
                 finally:
                     os.close(fd)
                 os.replace(tmp, caches / 'host-launch')
-                _hud('ROG Control', 'Opening…', icon='rog', accent='red', note='Inside Tuxintosh')
+                _hud('ROG Control', 'Toggling…' if has_window else 'Opening…',
+                     icon='rog', accent='red', note='Inside Tuxintosh')
                 return 0
             except OSError:
                 with contextlib.suppress(OSError):

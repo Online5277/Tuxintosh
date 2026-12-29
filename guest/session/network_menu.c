@@ -15,8 +15,11 @@ extern void _exit(int);
 extern void CFRelease(const void*);
 extern int open(const char*, int, ...);
 extern long read(int, void*, unsigned long);
+extern long write(int, const void*, unsigned long);
 extern int close(int);
 extern int unlink(const char*);
+extern int rename(const char*, const char*);
+extern int getpid(void);
 
 static int g_menu_log_fd = 2;
 
@@ -163,32 +166,101 @@ static const char* display(const char* state) {
     if (!strcmp(state, labels[i][0])) return labels[i][1];
   return "Unknown";
 }
+static void post_portal_start(const char* portal_id, int app_pid) {
+  if (!portal_id || !*portal_id || app_pid <= 0) return;
+  char tmp[256], dst[256], body[32];
+  int nt = snprintf(tmp, sizeof tmp, "/Library/Application Support/Apfelkern/LinuxApps/.req-%d-start", getpid());
+  int nd = snprintf(dst, sizeof dst, "/Library/Application Support/Apfelkern/LinuxApps/%s.start", portal_id);
+  int nb = snprintf(body, sizeof body, "%d\n", app_pid);
+  if (nt <= 0 || nt >= (int)sizeof tmp || nd <= 0 || nd >= (int)sizeof dst || nb <= 0 || nb >= (int)sizeof body)
+    return;
+  // O_WRONLY (1) | O_CREAT (0x200) | O_TRUNC (0x400) | O_NOFOLLOW (0x100) | O_CLOEXEC (0x1000000)
+  int fd = open(tmp, 1 | 0x200 | 0x400 | 0x100 | 0x1000000, 0600);
+  if (fd < 0) return;
+  long w = write(fd, body, (unsigned long)nb);
+  close(fd);
+  if (w != nb || rename(tmp, dst) != 0) unlink(tmp);
+}
+
 static void poll_host_launch(void* timer, void* context) {
   (void)timer;
   (void)context;
   if (getppid() != owner) _exit(0);
   // O_RDONLY (0) | O_NONBLOCK (0x4) | O_NOFOLLOW (0x100) | O_CLOEXEC (0x1000000) on Darwin
   // Lives in /Users/darwin/Library/Caches/Apfelkern so the darwin (501) menu process
-  // can atomically unlink it before launching.
+  // can atomically unlink it before acting.
   static const char req_path[] = "/Users/darwin/Library/Caches/Apfelkern/host-launch";
   int fd = open(req_path, 0 | 0x4 | 0x100 | 0x1000000);
   if (fd < 0) return;
-  char buf[256];
+  char buf[320];
   long n = read(fd, buf, sizeof buf - 1);
   close(fd);
   if (unlink(req_path) != 0) return;
   if (n <= 0) return;
   while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) --n;
   buf[n] = '\0';
+
+  // Optional prefix: "toggle:<portal_id>:/Applications/..." or "reopen:<portal_id>:/Applications/..."
+  int allow_close = 0;
+  char portal_id[32];
+  portal_id[0] = '\0';
+  const char* app_path = buf;
+  if ((n > 7 && memcmp(buf, "toggle:", 7) == 0) || (n > 7 && memcmp(buf, "reopen:", 7) == 0)) {
+    allow_close = (buf[0] == 't');
+    const char* p = buf + 7;
+    unsigned k = 0;
+    while (*p && *p != ':' && k + 1 < sizeof portal_id) {
+      if (*p < '0' || *p > '9') return;
+      portal_id[k++] = *p++;
+    }
+    portal_id[k] = '\0';
+    if (*p != ':') return;
+    app_path = p + 1;
+  }
+  long plen = 0;
+  while (app_path[plen]) ++plen;
   // Allow only clean /Applications/*.app bundle paths (no traversal).
-  if (n < 19 || memcmp(buf, "/Applications/", 14) != 0 || memcmp(buf + n - 4, ".app", 4) != 0) return;
-  for (long i = 0; i + 1 < n; ++i)
-    if (buf[i] == '.' && buf[i + 1] == '.') return;
+  if (plen < 19 || memcmp(app_path, "/Applications/", 14) != 0 ||
+      memcmp(app_path + plen - 4, ".app", 4) != 0) return;
+  for (long i = 0; i + 1 < plen; ++i)
+    if (app_path[i] == '.' && app_path[i + 1] == '.') return;
+
   void* pool = pool_push();
+  id bundle_cls = get_class("NSBundle");
+  id run_cls = get_class("NSRunningApplication");
+  id running = 0;
+  if (bundle_cls && run_cls) {
+    id bundle = ((id (*)(id, id, id))message)(bundle_cls, sel("bundleWithPath:"), str(app_path));
+    id bid = bundle ? send(bundle, "bundleIdentifier") : 0;
+    id list = bid ? ((id (*)(id, id, id))message)(run_cls, sel("runningApplicationsWithBundleIdentifier:"), bid) : 0;
+    unsigned long cnt = list ? ((unsigned long (*)(id, id))message)(list, sel("count")) : 0;
+    if (cnt > 0) running = ((id (*)(id, id, unsigned long))message)(list, sel("objectAtIndex:"), 0);
+  }
+
+  if (running) {
+    signed char is_active = ((signed char (*)(id, id))message)(running, sel("isActive"));
+    signed char is_hidden = ((signed char (*)(id, id))message)(running, sel("isHidden"));
+    if (allow_close && is_active && !is_hidden) {
+      ((signed char (*)(id, id))message)(running, sel("terminate"));
+      dprintf(g_menu_log_fd, "apfelkern-session: host-launch closed active %s\n", app_path);
+      pool_pop(pool);
+      return;
+    }
+    // Running in background or minimized to tray: raise window / reopen from tray & activate.
+    int apid = ((int (*)(id, id))message)(running, sel("processIdentifier"));
+    if (portal_id[0]) post_portal_start(portal_id, apid);
+    ((signed char (*)(id, id))message)(running, sel("unhide"));
+    ((signed char (*)(id, id, unsigned long))message)(running, sel("activateWithOptions:"), 2UL);
+    dprintf(g_menu_log_fd, "apfelkern-session: host-launch raised %s (pid=%d portal=%s)\n",
+            app_path, apid, portal_id);
+    pool_pop(pool);
+    return;
+  }
+
   id nsurl = get_class("NSURL");
   id ws_cls = get_class("NSWorkspace");
   if (nsurl && ws_cls) {
-    id url = ((id (*)(id, id, id))message)(nsurl, sel("fileURLWithPath:"), str(buf));
+    id url = ((id (*)(id, id, id))message)(nsurl, sel("fileURLWithPath:"), str(app_path));
     id ws = send(ws_cls, "sharedWorkspace");
     if (url && ws) {
       id cfg_cls = get_class("NSWorkspaceOpenConfiguration");
@@ -200,7 +272,7 @@ static void poll_host_launch(void* timer, void* context) {
       } else {
         ((signed char (*)(id, id, id))message)(ws, sel("openURL:"), url);
       }
-      dprintf(g_menu_log_fd, "apfelkern-session: host-launch opened %s\n", buf);
+      dprintf(g_menu_log_fd, "apfelkern-session: host-launch opened %s\n", app_path);
     }
   }
   pool_pop(pool);
