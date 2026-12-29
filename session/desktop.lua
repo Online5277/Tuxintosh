@@ -44,6 +44,14 @@ hl.bind("XF86Fn_F5", hl.dsp.exec_cmd(control .. "asus profile-next"), hw)
 hl.bind("XF86Launch3", hl.dsp.exec_cmd(control .. "asus rog-center"), keys)
 hl.bind("XF86DisplayToggle", hl.dsp.exec_cmd(control .. "outputs"), keys)
 hl.bind("XF86Display", hl.dsp.exec_cmd(control .. "outputs"), keys)
+hl.window_rule({
+    name="tuxintosh-rog",
+    match={class="^org\\.opengamingcollective\\.rog-control-center$"},
+    float=true,
+    center=true,
+    size="1040 700",
+    workspace="special:rog"
+})
 hl.on("hyprland.start", function()
     hl.exec_cmd(control .. "ready")
     hl.exec_cmd("sh -c 'command -v hyprsunset >/dev/null && ! pgrep -x hyprsunset >/dev/null && exec hyprsunset'")

@@ -768,11 +768,42 @@ def handle_asus(action):
             pass
         return 1
     if action == 'rog-center' and os.access('/usr/bin/rog-control-center', os.X_OK):
+        env = _hypr_env()
         try:
-            subprocess.Popen(['/usr/bin/rog-control-center'], env=_hypr_env(),
+            raw = subprocess.check_output(['/usr/bin/hyprctl', '-j', 'clients'], env=env,
+                                          text=True, stderr=subprocess.DEVNULL, timeout=1.5)
+            clients = json.loads(raw)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            clients = []
+        has_rog = any('rog-control-center' in (c.get('class') or '').lower() for c in clients)
+        if has_rog:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(['/usr/bin/hyprctl', 'eval',
+                                'hl.dispatch(hl.dsp.workspace.toggle_special("rog"))'],
+                               env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=1.5)
+            _hud('ROG Control', 'Toggled', icon='rog', accent='red', note='Press again to hide')
+            return 0
+        try:
+            subprocess.Popen(['/usr/bin/rog-control-center'], env=env,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
-            _hud('ROG Control', 'Opening…', icon='rog', accent='red', note='ASUS hardware panel')
+            _hud('ROG Control', 'Opening…', icon='rog', accent='red', note='Floating overlay')
+            # Open the floating special:rog overlay without disturbing fullscreen Apfelkern.
+            for _ in range(20):
+                time.sleep(0.08)
+                try:
+                    cur = json.loads(subprocess.check_output(
+                        ['/usr/bin/hyprctl', '-j', 'clients'], env=env,
+                        text=True, stderr=subprocess.DEVNULL, timeout=1.0))
+                except (OSError, subprocess.SubprocessError, ValueError):
+                    break
+                if any('rog-control-center' in (c.get('class') or '').lower() for c in cur):
+                    subprocess.run(['/usr/bin/hyprctl', 'eval',
+                                    'hl.dispatch(hl.dsp.workspace.toggle_special("rog"))'],
+                                   env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=1.5)
+                    break
             return 0
         except OSError:
             return 1
