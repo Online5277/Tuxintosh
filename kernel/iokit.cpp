@@ -1857,13 +1857,102 @@ struct PointerDelivery {
   }
 };
 
+// Lossless keyboard delivery: never drop a key-down or key-up when WindowServer
+// lags behind or misses a wake notification.
+struct KeyboardDelivery {
+  struct Event {
+    uint32_t size;
+    uint8_t data[128];
+  };
+  static constexpr size_t kLimit = 512;
+  std::deque<Event> pending;
+  std::condition_variable changed;
+  bool armed = false;
+  int node = -1;
+  pid_t worker = 0;
+  bool post(HidService& d, const void* data, uint32_t size) {
+    auto result = HidRing{d.queue}.push(data, size);
+    if (result == HidRing::Result::wake) hid_wake(d);
+    return result != HidRing::Result::full;
+  }
+  void drain(HidService& d) {
+    while (!pending.empty()) {
+      const auto& e = pending.front();
+      if (!post(d, e.data, e.size)) break;
+      pending.pop_front();
+    }
+  }
+  static void* monitor(void* arg) {
+    auto& self = *static_cast<KeyboardDelivery*>(arg);
+    std::unique_lock<std::mutex> lock(g_hid_lock);
+    for (;;) {
+      self.changed.wait(lock, [&] { return self.armed; });
+      unsigned delay = self.pending.empty() ? 15 : 2;
+      unsigned stalled = 0;
+      uint32_t last = UINT32_MAX;
+      while (self.armed) {
+        self.changed.wait_for(lock, std::chrono::milliseconds(delay));
+        HidService* d = hid_service_for(kUsagePageGenericDesktop, kUsageKeyboard);
+        if (!d || d->node != self.node || !d->notify_port || !d->queue) {
+          self.pending.clear();
+          self.armed = false;
+          break;
+        }
+        const HidRing ring{d->queue};
+        uint32_t h = ring.head();
+        if (h == ring.tail() && self.pending.empty()) {
+          self.armed = false;
+          break;
+        }
+        if (h != last) { last = h; stalled = 0; }
+        else ++stalled;
+        if (stalled && h != ring.tail() && !ipc::peek(d->notify_port, nullptr)) hid_wake(*d);
+        self.drain(*d);
+        delay = stalled >= 5 ? 200 : (stalled >= 2 || self.pending.empty()) ? 15 : 2;
+      }
+    }
+  }
+  void enqueue(HidService& d, const void* data, uint32_t size) {
+    if (size > sizeof(Event::data)) return;
+    if (worker != getpid()) {
+      pthread_t thread;
+      if (create_host_thread(&thread, nullptr, monitor, this) != 0) {
+        if (HidRing{d.queue}.push(data, size) != HidRing::Result::posted &&
+            !ipc::peek(d.notify_port, nullptr)) hid_wake(d);
+        return;
+      }
+      pthread_detach(thread);
+      worker = getpid();
+    }
+    if (node != d.node) { pending.clear(); node = d.node; }
+    const bool buffered = !pending.empty();
+    if (buffered) drain(d);
+    if (!pending.empty() || !post(d, data, size)) {
+      if (pending.size() < kLimit) {
+        auto& e = pending.emplace_back();
+        e.size = size;
+        memcpy(e.data, data, size);
+      }
+    }
+    if (!armed || (!buffered && !pending.empty())) {
+      armed = true;
+      changed.notify_one();
+    }
+  }
+};
+
 // The HID client owns its queue and notification port for the life of this
-// process. Do not start workers in clients which never receive pointer input.
+// process. Do not start workers in clients which never receive pointer/keyboard input.
 void hid_enqueue(HidService& d, const void* data, uint32_t size) {
   if (!d.queue || !d.notify_port) return;
   if (d.usage_page == kUsagePageGenericDesktop && d.usage == kUsagePointer) {
     static PointerDelivery* const pointer = new PointerDelivery();
     pointer->enqueue(d, data, size);
+    return;
+  }
+  if (d.usage_page == kUsagePageGenericDesktop && d.usage == kUsageKeyboard) {
+    static KeyboardDelivery* const keyboard = new KeyboardDelivery();
+    keyboard->enqueue(d, data, size);
     return;
   }
   auto result = HidRing{d.queue}.push(data, size);

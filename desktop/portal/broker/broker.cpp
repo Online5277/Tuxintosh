@@ -165,11 +165,33 @@ struct Broker:GPU{
         auto now=Clock::now();
         for(auto it=leases.begin();it!=leases.end();){
             if(it->consumer>=0 || it->expiry>now){++it;continue;}
-            // A minimized or stalled client must not pin every swapchain
-            // buffer. Preserve the last frame as a bounded GPU snapshot.
-            try{push(it->frame,std::move(it->source));}
-            catch(const std::exception& e){fprintf(stderr,"lease snapshot: %s\n",e.what());}
+            // If a newer frame for this surface already exists, drop the
+            // stale skipped lease without burning a synchronous GPU snapshot.
+            bool superseded=false;
+            for(const auto& other:leases){
+                if(other.frame.session==it->frame.session && other.frame.id==it->frame.id &&
+                   other.frame.seq>it->frame.seq){superseded=true;break;}
+            }
+            if(!superseded){
+                for(const auto& snap:ready){
+                    if(snap.info.session==it->frame.session && snap.info.id==it->frame.id &&
+                       snap.info.seq>it->frame.seq){superseded=true;break;}
+                }
+            }
+            if(!superseded){
+                // A minimized or stalled client must not pin every swapchain
+                // buffer. Preserve the last frame as a bounded GPU snapshot.
+                try{push(it->frame,std::move(it->source));}
+                catch(const std::exception& e){fprintf(stderr,"lease snapshot: %s\n",e.what());}
+            }
             release(*it);it=leases.erase(it);
+        }
+    }
+    void releaseOlder(uint32_t session,uint32_t id,uint32_t seq){
+        for(auto it=leases.begin();it!=leases.end();){
+            if(it->consumer<0 && it->frame.session==session && it->frame.id==id && it->frame.seq<seq){
+                release(*it);it=leases.erase(it);
+            }else ++it;
         }
     }
     bool serve(int sock,bool consumer){
@@ -191,12 +213,15 @@ struct Broker:GPU{
                         f.format,uint32_t(f.format==DRM_FORMAT_XRGB8888),f.mod};
                     sendfd(sock,&info,sizeof info,it->source.fd);
                     it->consumer=sock;
+                    releaseOlder(r.session,r.id,r.seq);
                     return true;
                 }
                 // Either the device lacks direct import or importing this
                 // layout failed. Materialize a snapshot from the same frame.
                 push(f,std::move(it->source));
-                release(*it);leases.erase(it);break;
+                release(*it);leases.erase(it);
+                releaseOlder(r.session,r.id,r.seq);
+                break;
             }
             if(done)return false;
             for(auto it=ready.begin();it!=ready.end();++it){

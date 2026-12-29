@@ -78,13 +78,36 @@ def arguments(screens):
     return args
 
 
+def best_mode_hz(row):
+    """Return the highest available refresh rate matching this output's size."""
+    modes = row.get("availableModes") if isinstance(row, dict) else None
+    w, h = (row.get("width"), row.get("height")) if isinstance(row, dict) else (None, None)
+    if not isinstance(modes, list) or type(w) is not int or type(h) is not int:
+        return None
+    best = None
+    prefix = f"{w}x{h}@"
+    for mode in modes:
+        if not isinstance(mode, str) or not mode.startswith(prefix):
+            continue
+        match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)Hz", mode[len(prefix):])
+        if not match:
+            continue
+        rate = float(match[1])
+        if 10 <= rate <= 1000:
+            hz = min(round(rate), 300, 655350000 // ((w + 60) * (h + 20)))
+            if best is None or hz > best:
+                best = hz
+    return best
+
+
 def render(screens):
     text = (HERE / "desktop.lua").read_text()
     for index, output in enumerate(screens):
         if not valid_name(output.name):
             raise ValueError("Invalid connector name")
-        # Position only. Never request a custom physical timing.
-        text += (f'hl.monitor({{output="{output.name}", mode="preferred", '
+        # Request the highest supported refresh rate at the native resolution
+        # (some GPU drivers list 60 Hz ahead of 165 Hz as the EDID "preferred" mode).
+        text += (f'hl.monitor({{output="{output.name}", mode="highrr", '
                  f'position="{index * output.width}x0", scale=1}})\n')
         if index == 0:
             text += f'hl.config({{cursor={{default_monitor="{output.name}"}}}})\n'
@@ -149,8 +172,24 @@ class Layout:
             previous = current
             time.sleep(.2)
         selected = select_outputs(rows, self.primary, self.secondary, self.single or not allow_dual)
+        want_hz = None
+        if len(selected) == 1:
+            row = next((r for r in rows if isinstance(r, dict) and r.get("name") == selected[0].name), None)
+            best = best_mode_hz(row)
+            if best and best > selected[0].hz:
+                want_hz = best
         self.write(selected)
         loaded = self.ctl("reload") is not None
+        if len(selected) == 1 and loaded and want_hz:
+            # Wait briefly for Hyprland to apply highrr (e.g. 60 Hz -> 165 Hz)
+            # before passing --rate to tuxintosh-launch.
+            for _ in range(6):
+                time.sleep(.15)
+                refreshed = select_outputs(self.outputs(), selected[0].name, single=True)
+                if refreshed and refreshed[0].name == selected[0].name:
+                    selected = refreshed
+                    if refreshed[0].hz >= want_hz:
+                        break
         if len(selected) == 2:
             left, right = selected
             expected = (left._replace(x=0, y=0), right._replace(x=left.width, y=0))

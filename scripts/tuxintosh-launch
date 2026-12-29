@@ -786,6 +786,12 @@ def run_desktop(args, monitor, lock, previous):
                 if args.unpaced:
                     cmd.append("--unpaced")
                     env["__GL_SYNC_TO_VBLANK"] = "0"
+                # Enable VRR/G-SYNC on NVIDIA OpenGL and avoid hidden vblank stalls
+                # when Wayland/Hyprland handles VRR/direct-scanout pacing.
+                env.setdefault("__GL_GSYNC_ALLOWED", "1")
+                env.setdefault("__GL_VRR_ALLOWED", "1")
+                if os.environ.get("WAYLAND_DISPLAY") and os.environ.get("TUX_VSYNC") != "1":
+                    env.setdefault("__GL_SYNC_TO_VBLANK", "0")
                 if args.apps_only:
                     cmd.extend(["--kernel-arg=--gpu-not", "--kernel-arg=WindowServer"])
                 else:

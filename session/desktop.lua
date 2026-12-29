@@ -1,5 +1,5 @@
 -- Only loaded by the Tuxintosh login option. Leave other sessions alone.
-hl.monitor({output="", mode="preferred", position="auto", scale=1})
+hl.monitor({output="", mode="highrr", position="auto", scale=1})
 hl.config({
     general={gaps_in=0, gaps_out=0, border_size=0},
     decoration={rounding=0, shadow={enabled=false}, blur={enabled=false}},
@@ -7,7 +7,8 @@ hl.config({
     xwayland={enabled=true, force_zero_scaling=true},
     input={follow_mouse=0, accel_profile="flat"},
     misc={disable_autoreload=true, disable_hyprland_logo=true, disable_splash_rendering=true,
-          background_color="rgb(0e1219)", enable_anr_dialog=false},
+          background_color="rgb(0e1219)", enable_anr_dialog=false, vrr=1},
+    render={direct_scanout=1},
     ecosystem={no_update_news=true, no_donation_nag=true},
     cursor={sync_gsettings_theme=false}
 })
