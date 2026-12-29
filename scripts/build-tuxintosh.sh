@@ -14,6 +14,7 @@ scripts/build-kernel.sh
 scripts/build-fwprep.sh
 scripts/build-session.sh
 scripts/build-audio.sh
+guest/disk-opener/build-nosdk.sh
 mkdir -p graphics/{bin,lib} build/runtime/bin build/runtime/kernel build/metal/{bin,lib,kernel}
 graphics/build-lib.sh
 graphics/linux-host/build.sh

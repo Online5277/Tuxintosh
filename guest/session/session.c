@@ -557,6 +557,29 @@ static void start_linux_apps(void) {
   _exit(127);
 }
 
+// Apfelkern: register Apfelkern Disk Image Opener as the default .dmg viewer
+// when installed so double-clicking any .dmg in Finder works immediately.
+// Retries briefly in a background helper in case LaunchServices is still starting.
+static void register_disk_opener(void) {
+  static const char opener[] =
+      "/Applications/Apfelkern Disk Image Opener.app/Contents/MacOS/ApfelkernDiskImageOpener";
+  int pid = fork();
+  if (pid != 0) return;
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    if (attempt > 0) sleep(5);
+    int child = fork();
+    if (child == 0) {
+      char* const args[] = {(char*)opener, "--register", (char*)0};
+      execv(opener, args);
+      _exit(127);
+    }
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child) _exit(0);
+    if (status == 0 || (status >> 8) == 127) _exit(0);
+  }
+  _exit(0);
+}
+
 // Apfelkern: a missing private sysctl means an older kernel or a boot
 // without a scratch directory. Leave the login unchanged in either case.
 static int host_halt_requested(void) {
@@ -900,6 +923,7 @@ int main(int argc, char** argv) {
   kickstart(uid, "com.apple.SystemUIServer.agent");
   // Apfelkern: make the Linux application bundles visible to LaunchServices and Spotlight.
   start_linux_apps();
+  register_disk_opener();
   // Apfelkern: the Intel setup removes launch triggers. Bring up the two
   // catalogue services after Finder so that the first App Store request
   // has a live XPC endpoint. No sign-in or Store transaction is performed.
