@@ -21,7 +21,7 @@ inline std::optional<PortalDevice> portalDevice(VkPhysicalDevice device) {
     info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     info.pNext = &drm;
     vkGetPhysicalDeviceProperties2(device, &info);
-    if (info.properties.vendorID != 0x10de || !drm.hasRender)
+    if (info.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU || !drm.hasRender)
         return std::nullopt;
     const dev_t render = makedev(drm.renderMajor, drm.renderMinor);
     if (const char *path = std::getenv("APFELKERN_RENDER_NODE"); path && *path) {

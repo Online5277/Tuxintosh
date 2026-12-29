@@ -751,7 +751,8 @@ def run_desktop(args, monitor, lock, previous):
                              "--socket-dir", str(portal_dir), "--panel", args.size,
                              "--rate", str(args.rate), "--watch-pid", str(os.getpid())],
                             env=dict(os.environ,TUX_SESSION_DIR=str(desktop.run) if desktop else "",
-                                TUX_LINUX_MOUNT=str(desktop.mount) if desktop else ""),
+                                TUX_LINUX_MOUNT=str(desktop.mount) if desktop else "",
+                                TUX_PORTAL_GPU="amd" if icd_path == AMD_ICD else "nvidia"),
                             stdin=subprocess.DEVNULL)
                     except OSError as exc:
                         note(f"Linux application service unavailable: {exc}")

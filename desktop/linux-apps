@@ -124,8 +124,16 @@ NVIDIA_ENV = {
     "__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/10_nvidia.json",
     "__GL_SHADER_DISK_CACHE": "0",
 }
+AMD_ENV = {
+    "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/radeon_icd.json",
+    "VK_ICD_FILENAMES": "/usr/share/vulkan/icd.d/radeon_icd.json",
+    "__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/50_mesa.json",
+    "DISABLE_LAYER_NV_OPTIMUS_1": "1",
+    "VK_LOADER_LAYERS_DISABLE": "VK_LAYER_NV_optimus,VK_LAYER_NV_present",
+}
+PORTAL_GPU_ENV = dict(AMD_ENV if os.environ.get("TUX_PORTAL_GPU", "").lower() == "amd" else NVIDIA_ENV)
 if os.environ.get("APFELKERN_RENDER_NODE"):
-    NVIDIA_ENV["APFELKERN_RENDER_NODE"] = os.environ["APFELKERN_RENDER_NODE"]
+    PORTAL_GPU_ENV["APFELKERN_RENDER_NODE"] = os.environ["APFELKERN_RENDER_NODE"]
 WAYLAND_ENV = {
     "WAYLAND_DISPLAY": "apfelkern-0",
     "XDG_SESSION_TYPE": "wayland",
@@ -2010,7 +2018,7 @@ class Manager:
         comp_env = dict(base_env)
         comp_env["TUX_MAC_ROOT"]=str(self.root)
         comp_env["TUX_LINUX_MOUNT"]=os.getenv("TUX_LINUX_MOUNT","")
-        comp_env.update(NVIDIA_ENV)
+        comp_env.update(PORTAL_GPU_ENV)
         comp_env["APFELKERN_PORTAL_DIRECT"]=os.getenv("TUX_DIRECT","1")
         if os.environ.get("TUX_SESSION_DIR"):comp_env["TUX_SESSION_DIR"]=os.environ["TUX_SESSION_DIR"]
         key=meta.get("_original",meta.get("desktop_id","")).casefold()
@@ -2107,7 +2115,7 @@ class Manager:
             self._fail(inst, f"Could not prepare the Wayland runtime: {exc}")
             return
         app_env = dict(base_env)
-        app_env.update(NVIDIA_ENV)
+        app_env.update(PORTAL_GPU_ENV)
         app_env.update(WAYLAND_ENV)
         app_env["XDG_RUNTIME_DIR"] = str(app_rt)
         configure_media_runtime(app_env, real_rt)
