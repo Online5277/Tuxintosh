@@ -661,10 +661,95 @@ static int activate_psn(const u32 psn[2]) {
   return error == 0;
 }
 
+struct mru_entry {
+  u32 psn[2];
+  int pid;
+};
+enum { kMruMax = 16 };
+static struct mru_entry g_mru[kMruMax];
+static int g_mru_count = 0;
+
+static void mru_record(const u32 psn[2], int pid) {
+  if ((!psn[0] && !psn[1]) || pid <= 0) return;
+  if (g_mru_count > 0 && g_mru[0].pid == pid &&
+      g_mru[0].psn[0] == psn[0] && g_mru[0].psn[1] == psn[1]) return;
+  int idx = -1;
+  for (int i = 0; i < g_mru_count; ++i) {
+    if (g_mru[i].pid == pid || (g_mru[i].psn[0] == psn[0] && g_mru[i].psn[1] == psn[1])) {
+      idx = i;
+      break;
+    }
+  }
+  int end = idx >= 0 ? idx : (g_mru_count < kMruMax ? g_mru_count++ : kMruMax - 1);
+  for (int i = end; i > 0; --i) g_mru[i] = g_mru[i - 1];
+  g_mru[0].psn[0] = psn[0];
+  g_mru[0].psn[1] = psn[1];
+  g_mru[0].pid = pid;
+}
+
+static int get_zorder_windows(int cid, int* list, int cap, int* count) {
+  static int (*onscreen_list)(int cid, int owner, int cap, int* list, int* count) = 0;
+  static int loaded = 0;
+  if (!loaded) {
+    loaded = 1;
+    void* sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight", 1);
+    if (sl) onscreen_list = dlsym(sl, "SLSGetOnScreenWindowList");
+    if (sl && !onscreen_list) onscreen_list = dlsym(sl, "CGSGetOnScreenWindowList");
+  }
+  if (onscreen_list && !onscreen_list(cid, 0, cap, list, count)) return 0;
+  return SLSGetWindowList(cid, 0, cap, list, count);
+}
+
+static int pid_has_visible_normal_window(int cid, int target_pid, const int* list, int n) {
+  for (int i = 0; i < n; ++i) {
+    unsigned char on = 0;
+    int level = 0, owner = 0, pid = 0;
+    float alpha = 0;
+    double r[4] = {0, 0, 0, 0};
+    if (SLSWindowIsOrderedIn(cid, list[i], &on) || !on) continue;
+    if (SLSGetWindowOwner(cid, list[i], &owner) || SLSConnectionGetPID(owner, &pid) || pid != target_pid) continue;
+    if (SLSGetWindowLevel(cid, list[i], &level) || level < 0 || level >= 24) continue;
+    if (SLSGetWindowAlpha(cid, list[i], &alpha) || alpha <= 0.01f) continue;
+    if (SLSGetScreenRectForWindow(cid, list[i], r) || r[2] < 32.0 || r[3] < 32.0) continue;
+    return 1;
+  }
+  return 0;
+}
+
 static void activate_next_or_finder(int cid, int exiting_pid, int self_pid) {
-  int list[64], n = 0;
-  if (!SLSGetWindowList(cid, 0, 64, list, &n)) {
-    for (int i = 0; i < n && i < 64; ++i) {
+  int list[128], n = 0;
+  int have_list = !get_zorder_windows(cid, list, 128, &n);
+  if (n > 128) n = 128;
+
+  // 1. Prefer the exact most-recently-focused app (MRU stack), matching macOS
+  // behavior instead of jumping to an older window in unsorted window-list order.
+  for (int i = 0; i < g_mru_count; ++i) {
+    int pid = g_mru[i].pid;
+    u32 serial[2] = {g_mru[i].psn[0], g_mru[i].psn[1]};
+    if (pid <= 0 || pid == exiting_pid || pid == self_pid) continue;
+    if (pid == g_finder_pid) {
+      if (finder_to_front()) {
+        dprintf(g_log_fd, "apfelkern-session [%llu ms]: pre-exit handoff (MRU) -> Finder\n",
+                (unsigned long long)(mach_absolute_time() / 1000000ull));
+        return;
+      }
+      continue;
+    }
+    int owner = 0, live_pid = 0;
+    if (SLSGetConnectionIDForPSN(cid, serial, &owner) || SLSConnectionGetPID(owner, &live_pid) ||
+        live_pid != pid) continue;
+    if (psn_inspect(serial, 0) != kPsnRegular) continue;
+    if (have_list && !pid_has_visible_normal_window(cid, pid, list, n)) continue;
+    if (activate_psn(serial)) {
+      dprintf(g_log_fd, "apfelkern-session [%llu ms]: pre-exit handoff (MRU) -> pid=%d (%#x-%#x)\n",
+              (unsigned long long)(mach_absolute_time() / 1000000ull), pid, serial[0], serial[1]);
+      return;
+    }
+  }
+
+  // 2. Fallback: walk true front-to-back on-screen Z-order.
+  if (have_list) {
+    for (int i = 0; i < n; ++i) {
       unsigned char on = 0;
       int level = 0, owner = 0, pid = 0;
       float alpha = 0;
@@ -678,7 +763,7 @@ static void activate_next_or_finder(int cid, int exiting_pid, int self_pid) {
       if (pid <= 0 || pid == exiting_pid || pid == self_pid || pid == g_finder_pid) continue;
       if (SLSGetConnectionPSN(owner, serial) || psn_inspect(serial, 0) != kPsnRegular) continue;
       if (activate_psn(serial)) {
-        dprintf(g_log_fd, "apfelkern-session [%llu ms]: pre-exit handoff -> pid=%d (%#x-%#x)\n",
+        dprintf(g_log_fd, "apfelkern-session [%llu ms]: pre-exit handoff (zorder) -> pid=%d (%#x-%#x)\n",
                 (unsigned long long)(mach_absolute_time() / 1000000ull), pid, serial[0], serial[1]);
         return;
       }
@@ -718,8 +803,13 @@ static void run_focus_loop(const u32 serial[2], int self_pid, int waited, int* l
     if (!SLPSGetFrontProcess(front) && (front[0] || front[1]) &&
         !SLSGetConnectionIDForPSN(cid, front, &owner) &&
         !SLSConnectionGetPID(owner, &fpid) && fpid > 0 &&
-        fpid != self_pid && fpid != g_finder_pid) {
-      watch_target = fpid;
+        fpid != self_pid) {
+      if (fpid == g_finder_pid || psn_inspect(front, 0) == kPsnRegular) {
+        mru_record(front, fpid);
+      }
+      if (fpid != g_finder_pid) {
+        watch_target = fpid;
+      }
     }
     int pre_exit = front_watch_call(watch_target);
     if (pre_exit > 0) {

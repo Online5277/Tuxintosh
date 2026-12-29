@@ -401,7 +401,8 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
 }
 - (void)button:(NSEvent *)e down:(int)d {
     if(d){
-        if(!_popup && !_subsurface && _shell && !_shell.isKeyWindow){
+        if(!_popup && !_subsurface && _shell && (!NSApp.isActive || !_shell.isKeyWindow)){
+            [NSApp activateIgnoringOtherApps:YES];
             [_shell makeKeyAndOrderFront:nil];
             input(_key,"focus 1");
         }
