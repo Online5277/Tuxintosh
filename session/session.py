@@ -582,10 +582,18 @@ def handle_touchpad(action):
         data = json.loads(raw)
     except (OSError, subprocess.SubprocessError, ValueError):
         return 1
-    pads = [m['name'] for m in data.get('mice', [])
-            if isinstance(m.get('name'), str) and 'touchpad' in m['name'].lower()]
+    mice = [m['name'] for m in data.get('mice', []) if isinstance(m.get('name'), str)]
+    pads = [name for name in mice if 'touchpad' in name.lower()]
     if not pads:
         return 1
+    # Precision I2C touchpads (e.g. ASCP1200) also register a sibling '-mouse' node.
+    targets = list(pads)
+    for pad in pads:
+        if pad.lower().endswith('-touchpad'):
+            prefix = pad[:-len('-touchpad')]
+            sibling = prefix + '-mouse'
+            if sibling in mice and sibling not in targets:
+                targets.append(sibling)
     state_file = Path(env['XDG_RUNTIME_DIR']) / 'tuxintosh-touchpad.state'
     if action == 'on':
         enable = True
@@ -598,7 +606,7 @@ def handle_touchpad(action):
         enable = (cur == '0')
     lua_val = 'true' if enable else 'false'
     ok = False
-    for name in pads:
+    for name in targets:
         if not re.fullmatch(r'[A-Za-z0-9_.:/\-]+', name):
             continue
         code = f'hl.device({{name="{name}", enabled={lua_val}}})'
