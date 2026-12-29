@@ -81,8 +81,11 @@ class TestDisplayMode(unittest.TestCase):
         self.assertEqual(launcher.select_vulkan_icd("nvidia")[0], launcher.NVIDIA_ICD)
         self.assertEqual(launcher.select_vulkan_icd("dgpu")[0], launcher.NVIDIA_ICD)
         with patch.object(launcher.Path, "is_file", return_value=True):
-            self.assertEqual(launcher.select_vulkan_icd("auto", drm_drv="amdgpu")[0], launcher.AMD_ICD)
-            self.assertEqual(launcher.select_vulkan_icd("auto", drm_drv="nvidia")[0], launcher.NVIDIA_ICD)
+            # Hybrid AMD+NVIDIA laptop: AC power uses RTX dGPU (adaptive clocks),
+            # battery uses AMD iGPU so dGPU stays suspended in D3cold.
+            self.assertEqual(launcher.select_vulkan_icd("auto", drm_drv="amdgpu", ac_power=True)[0], launcher.NVIDIA_ICD)
+            self.assertEqual(launcher.select_vulkan_icd("auto", drm_drv="amdgpu", ac_power=False)[0], launcher.AMD_ICD)
+            self.assertEqual(launcher.select_vulkan_icd("auto", drm_drv="nvidia", ac_power=False)[0], launcher.NVIDIA_ICD)
 
     def test_nvidia_powermizer_handles_missing_or_failing_binary(self):
         with patch.object(launcher.Path, "is_file", return_value=False):

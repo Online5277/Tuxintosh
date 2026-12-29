@@ -68,13 +68,35 @@ def set_nvidia_core_clocks(clock_range=None):
         return False
 
 
-def select_vulkan_icd(gpu_pref=None, nvidia_icd=NVIDIA_ICD, amd_icd=AMD_ICD, drm_drv=None):
+def on_ac_power(supply_root=Path("/sys/class/power_supply")):
+    """Return True if AC mains power is connected (or on desktops without batteries)."""
+    try:
+        entries = list(supply_root.iterdir())
+    except OSError:
+        return True
+    saw_mains = False
+    for entry in entries:
+        try:
+            kind = (entry / "type").read_text(encoding="ascii").strip()
+            if kind != "Mains":
+                continue
+            saw_mains = True
+            if (entry / "online").read_text(encoding="ascii").strip() == "1":
+                return True
+        except OSError:
+            continue
+    return not saw_mains
+
+
+def select_vulkan_icd(gpu_pref=None, nvidia_icd=NVIDIA_ICD, amd_icd=AMD_ICD, drm_drv=None, ac_power=None):
     """Select the Vulkan ICD for gpu-host (TUX_GPU=amd|nvidia|auto).
 
-    In 'auto' mode on hybrid AMD+NVIDIA laptops where amdgpu drives the active
-    display, prefer the AMD iGPU (RADV) for the unified-memory desktop shell so
-    the discrete NVIDIA GPU can stay idle/asleep on the normal power profile
-    and remain free for apps that explicitly offload to it.
+    In 'auto' mode on hybrid AMD+NVIDIA laptops:
+      - On AC power: use the discrete NVIDIA GPU with normal adaptive clocks
+        so macOS Metal 3D apps (e.g. Roblox) and bridged Linux apps get full
+        dGPU performance while Hyprland/eDP-1 scanout stays on the AMD iGPU.
+      - On Battery: use the AMD iGPU (RADV) so the NVIDIA dGPU stays suspended
+        in D3cold (0 W) for battery life.
     """
     pref = (gpu_pref if gpu_pref is not None else os.environ.get("TUX_GPU", "")).strip().lower()
     if pref in ("amd", "radv", "igpu", "integrated"):
@@ -82,7 +104,9 @@ def select_vulkan_icd(gpu_pref=None, nvidia_icd=NVIDIA_ICD, amd_icd=AMD_ICD, drm
     if pref in ("nvidia", "nv", "dgpu", "discrete"):
         return nvidia_icd, "NVIDIA Vulkan"
     if drm_drv == "amdgpu" and Path(amd_icd).is_file():
-        return amd_icd, "AMD Radeon Vulkan (RADV)"
+        powered = on_ac_power() if ac_power is None else bool(ac_power)
+        if not powered or not Path(nvidia_icd).is_file():
+            return amd_icd, "AMD Radeon Vulkan (RADV)"
     if Path(nvidia_icd).is_file():
         return nvidia_icd, "NVIDIA Vulkan"
     if Path(amd_icd).is_file():
