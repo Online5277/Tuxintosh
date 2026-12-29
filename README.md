@@ -15,6 +15,7 @@
 <p align="center">
   <a href="#build-and-install">Build and install</a> ·
   <a href="docs/session.md">Login session and monitors</a> ·
+  <a href="docs/daily-driver.md">Daily-driver enhancements</a> ·
   <a href="docs/desktop-readiness.md">Desktop roadmap</a> ·
   <a href="desktop/README.md">Linux integration</a>
 </p>

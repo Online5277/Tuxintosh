@@ -644,6 +644,7 @@ void PanelView::pointer(QMouseEvent* e) {
 
 void PanelView::mousePressEvent(QMouseEvent* e) {
   setFocus();
+  if (!capture_.active() && link_->captureWanted()) requestCapture();
   pointer(e);
 }
 

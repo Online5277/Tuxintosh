@@ -449,15 +449,36 @@ def _hypr_env():
     return env
 
 
-def _hud(message, icon=-1, color='rgb(2a84ff)', ms=1400):
+def _hud(title, subtitle='', icon='volume', level=None, accent='blue', muted=False, note=''):
     if not os.environ.get('HYPRLAND_INSTANCE_SIGNATURE'):
         return
     env = _hypr_env()
+    payload = {
+        'icon': icon,
+        'title': title,
+        'subtitle': subtitle,
+        'accent': accent,
+        'muted': muted,
+    }
+    if level is not None:
+        payload['level'] = max(0.0, min(1.0, float(level)))
+    if note:
+        payload['note'] = note
+    hud_script = HERE / 'hud.py'
+    if hud_script.is_file():
+        try:
+            mod = runpy.run_path(str(hud_script))
+            if mod['send_hud'](payload, env=env):
+                return
+        except Exception:
+            pass
+    # Fallback only if GTK/layer-shell HUD is unavailable
+    msg = f'{title}: {subtitle}' if subtitle else title
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         subprocess.run(['/usr/bin/hyprctl', 'dismissnotify'], env=env,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=0.5)
-        subprocess.run(['/usr/bin/hyprctl', 'notify', str(icon), str(ms), color, str(message)],
+        subprocess.run(['/usr/bin/hyprctl', 'notify', '-1', '1400', 'rgb(2a84ff)', msg],
                        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=0.5)
 
@@ -561,8 +582,8 @@ def adjust_brightness(delta_text):
         return 1
     with contextlib.suppress(OSError):
         state_file.write_text(f'{target_pct}\n')
-    suffix = ' (GPU LUT)' if gamma_ok else (' (RCC Auto-Brightness On)' if is_asus_auto_brightness() else '')
-    _hud(f'Brightness: {target_pct}%{suffix}')
+    note = 'GPU LUT' if gamma_ok else ('RCC Auto-Brightness On' if is_asus_auto_brightness() else '')
+    _hud('Brightness', f'{target_pct}%', icon='brightness', level=target_pct / 100.0, accent='amber', note=note)
     return 0
 
 
@@ -590,29 +611,32 @@ def handle_volume(action):
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
             pct, muted = _wpctl_read_volume('@DEFAULT_AUDIO_SINK@')
             if pct is not None:
-                _hud('Volume: Muted' if muted else f'Volume: {pct}%')
+                _hud('Volume', 'Muted' if muted else f'{pct}%', icon='volume',
+                     level=pct / 100.0, accent='red' if muted else 'blue', muted=muted)
             return 0
         if action == 'down':
             subprocess.run([wpctl, 'set-volume', '@DEFAULT_AUDIO_SINK@', '5%-'],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
             pct, muted = _wpctl_read_volume('@DEFAULT_AUDIO_SINK@')
             if pct is not None:
-                _hud('Volume: Muted' if muted else f'Volume: {pct}%')
+                _hud('Volume', 'Muted' if muted else f'{pct}%', icon='volume',
+                     level=pct / 100.0, accent='red' if muted else 'blue', muted=muted)
             return 0
         if action == 'mute':
             subprocess.run([wpctl, 'set-mute', '@DEFAULT_AUDIO_SINK@', 'toggle'],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
             pct, muted = _wpctl_read_volume('@DEFAULT_AUDIO_SINK@')
             if pct is not None:
-                _hud('Volume: Muted' if muted else f'Volume: {pct}%',
-                     color='rgb(ff6b6b)' if muted else 'rgb(2a84ff)')
+                _hud('Volume', 'Muted' if muted else f'{pct}%', icon='volume',
+                     level=pct / 100.0, accent='red' if muted else 'blue', muted=muted)
             return 0
         if action == 'mic-mute':
             subprocess.run([wpctl, 'set-mute', '@DEFAULT_AUDIO_SOURCE@', 'toggle'],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
             _, muted = _wpctl_read_volume('@DEFAULT_AUDIO_SOURCE@')
-            _hud('Microphone: Muted' if muted else 'Microphone: Active',
-                 color='rgb(ff6b6b)' if muted else 'rgb(30c48d)')
+            _hud('Microphone', 'Muted' if muted else 'Active', icon='mic',
+                 accent='red' if muted else 'green', muted=muted,
+                 note='Audio input muted' if muted else 'Audio input live')
             return 0
     except (OSError, subprocess.SubprocessError):
         return 1
@@ -670,8 +694,9 @@ def handle_touchpad(action):
         return 1
     with contextlib.suppress(OSError):
         state_file.write_text('1\n' if enable else '0\n')
-    _hud('Touchpad: Enabled' if enable else 'Touchpad: Disabled',
-         color='rgb(30c48d)' if enable else 'rgb(ff9f43)')
+    _hud('Touchpad', 'Enabled' if enable else 'Disabled', icon='touchpad',
+         accent='green' if enable else 'amber', muted=not enable,
+         note='Built-in trackpad active' if enable else 'Built-in trackpad locked')
     return 0
 
 
@@ -687,7 +712,9 @@ def handle_kbd_backlight(action):
             out = subprocess.check_output(['/usr/bin/asusctl', 'leds', 'get'],
                                           text=True, stderr=subprocess.DEVNULL, timeout=2)
             level = out.strip().split(':')[-1].strip() or ('Up' if action == 'up' else 'Down')
-            _hud(f'Keyboard Backlight: {level}')
+            lvl_map = {'off': 0.0, 'low': 0.33, 'med': 0.66, 'medium': 0.66, 'high': 1.0}
+            _hud('Keyboard Light', level, icon='kbd',
+                 level=lvl_map.get(level.lower(), 0.5), accent='cyan')
             return 0
         except (OSError, subprocess.SubprocessError):
             pass
@@ -704,7 +731,8 @@ def handle_kbd_backlight(action):
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, timeout=2)
             if r.returncode == 0:
-                _hud(f'Keyboard Backlight: {nxt}/{mx}')
+                _hud('Keyboard Light', f'{nxt}/{mx}', icon='kbd',
+                     level=(nxt / mx) if mx > 0 else 0.0, accent='cyan')
                 return 0
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
@@ -720,8 +748,11 @@ def handle_asus(action):
                            stderr=subprocess.DEVNULL, timeout=2)
             out = subprocess.check_output(['/usr/bin/asusctl', 'profile', 'get'],
                                           text=True, stderr=subprocess.DEVNULL, timeout=2)
-            first = out.strip().splitlines()[0] if out.strip() else 'Profile Switched'
-            _hud(first.replace('Active profile is ', 'Performance Profile: ').replace('Active profile: ', 'Performance Profile: '))
+            first = out.strip().splitlines()[0] if out.strip() else 'Switched'
+            prof = first.split(':')[-1].replace('Active profile is', '').strip() or 'Switched'
+            prof_lvl = {'quiet': 0.22, 'balanced': 0.56, 'performance': 1.0}.get(prof.lower(), 0.56)
+            prof_col = {'quiet': 'cyan', 'balanced': 'blue', 'performance': 'orange'}.get(prof.lower(), 'blue')
+            _hud('Performance', prof, icon='profile', level=prof_lvl, accent=prof_col)
             return 0
         except (OSError, subprocess.SubprocessError):
             return 1
@@ -731,7 +762,7 @@ def handle_asus(action):
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, timeout=2)
             if r.returncode == 0:
-                _hud('Keyboard Aura: Next Mode')
+                _hud('Keyboard Aura', 'Next Effect', icon='aura', accent='purple', note='RGB lighting updated')
                 return 0
         except (OSError, subprocess.SubprocessError):
             pass
@@ -741,7 +772,7 @@ def handle_asus(action):
             subprocess.Popen(['/usr/bin/rog-control-center'], env=_hypr_env(),
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)
-            _hud('Opening ROG Control Center')
+            _hud('ROG Control', 'Opening…', icon='rog', accent='red', note='ASUS hardware panel')
             return 0
         except OSError:
             return 1

@@ -192,6 +192,16 @@ class TestSessionHotkeys(unittest.TestCase):
         ):
             self.assertIn(fn, mod)
 
+    def test_liquid_glass_hud_renders_all_icons(self):
+        import cairo
+        hud = runpy.run_path(str(ROOT / "session/hud.py"))
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 64, 64)
+        ctx = cairo.Context(surface)
+        for icon in ("volume", "mic", "brightness", "touchpad", "kbd", "profile", "aura", "rog"):
+            for muted in (False, True):
+                hud["_draw_icon"](ctx, icon, 32.0, 32.0, 0.72, muted, hud["ACCENTS"]["blue"], 0.4, 0.5)
+        self.assertTrue(hud["hud_socket_path"]({"XDG_RUNTIME_DIR": "/tmp"}).endswith("/tuxintosh-hud.sock"))
+
 
 if __name__ == "__main__":
     unittest.main()

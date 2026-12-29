@@ -436,6 +436,7 @@ def _prompt_wifi_password_dialog(ssid):
     try:
         import gi
         gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
         from gi.repository import Gdk, Gtk
         if not Gtk.init_check(None)[0]:
             raise RuntimeError("Gtk init failed")
@@ -449,16 +450,20 @@ def _prompt_wifi_password_dialog(ssid):
             lib.gtk_layer_is_supported.argtypes = []
             lib.gtk_layer_is_supported.restype = c.c_int
             if lib.gtk_layer_is_supported():
-                lib.gtk_layer_init_for_window.argtypes = [c.c_void_p]
-                lib.gtk_layer_set_namespace.argtypes = [c.c_void_p, c.c_char_p]
-                lib.gtk_layer_set_layer.argtypes = [c.c_void_p, c.c_int]
-                lib.gtk_layer_set_keyboard_mode.argtypes = [c.c_void_p, c.c_int]
-                handle = hash(win)
-                lib.gtk_layer_init_for_window(handle)
-                lib.gtk_layer_set_namespace(handle, b"tuxintosh-wifi-prompt")
-                lib.gtk_layer_set_layer(handle, 3)  # OVERLAY
-                lib.gtk_layer_set_keyboard_mode(handle, 1)  # EXCLUSIVE
-        except OSError:
+                unpack = c.pythonapi.PyCapsule_GetPointer
+                unpack.argtypes = (c.py_object, c.c_char_p)
+                unpack.restype = c.c_void_p
+                handle = unpack(win.__gpointer__, None)
+                if handle:
+                    lib.gtk_layer_init_for_window.argtypes = [c.c_void_p]
+                    lib.gtk_layer_set_namespace.argtypes = [c.c_void_p, c.c_char_p]
+                    lib.gtk_layer_set_layer.argtypes = [c.c_void_p, c.c_int]
+                    lib.gtk_layer_set_keyboard_mode.argtypes = [c.c_void_p, c.c_int]
+                    lib.gtk_layer_init_for_window(handle)
+                    lib.gtk_layer_set_namespace(handle, b"tuxintosh-wifi-prompt")
+                    lib.gtk_layer_set_layer(handle, 3)  # OVERLAY
+                    lib.gtk_layer_set_keyboard_mode(handle, 1)  # EXCLUSIVE
+        except (OSError, ValueError, AttributeError, TypeError):
             pass
         css = Gtk.CssProvider()
         css.load_from_data(b"""

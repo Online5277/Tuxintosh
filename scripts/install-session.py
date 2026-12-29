@@ -11,7 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "session"
-MODULES = ("session.py", "displays.py", "guard.py", "recovery.py", "status.py", "desktop.lua")
+MODULES = ("session.py", "displays.py", "guard.py", "recovery.py", "status.py", "hud.py", "desktop.lua")
 FILES = {*MODULES, "login.json", "logo.png"}
 FORMAT = "tuxintosh-login-1"
 
@@ -53,8 +53,9 @@ def check_destination(dest):
         raise ValueError(f"Refusing to change a symlink at {dest}")
     if not dest.exists():
         return
+    existing = {f.name for f in dest.iterdir()}
     if (not dest.is_dir() or dest.stat().st_uid != os.getuid() or
-            {f.name for f in dest.iterdir()} != FILES or
+            not existing <= FILES or "login.json" not in existing or "session.py" not in existing or
             any(f.is_symlink() or not f.is_file() for f in dest.iterdir())):
         raise ValueError(f"Unrecognized installation at {dest}")
     data = json.loads((dest / "login.json").read_text())
@@ -67,7 +68,7 @@ def install_user(dest, checkout, args):
     if args.remove:
         if dest.exists():
             for name in FILES:
-                (dest / name).unlink()
+                (dest / name).unlink(missing_ok=True)
             dest.rmdir()
         return
     valid_name = runpy.run_path(str(SOURCE / "displays.py"))["valid_name"]
