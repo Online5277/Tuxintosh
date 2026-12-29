@@ -106,6 +106,8 @@ CHROMIUM_TOKENS = {
     "msedge", "edge", "discord", "discordapp", "slack", "spotify", "obsidian",
     "notion", "postman", "vscode", "code", "codium", "vscodium", "teams",
     "element", "signal", "whatsapp", "figma", "nwjs", "antigravity",
+    "pear", "youtube", "vesktop", "vencord", "equibop", "armcord", "legcord",
+    "cursor", "windsurf", "bitwarden", "ferdium", "tidal", "beeper", "webcord",
 }
 REMOVE_ENV = (
     "DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "WAYLAND_DEBUG", "WAYLAND_DISPLAY",
@@ -122,7 +124,9 @@ REMOVE_ENV = (
 NVIDIA_ENV = {
     "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/nvidia_icd.json",
     "__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/10_nvidia.json",
-    "__GL_SHADER_DISK_CACHE": "0",
+    "__GL_SHADER_DISK_CACHE": "1",
+    "__GL_SHADER_DISK_CACHE_SIZE": "4294967296",
+    "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP": "1",
 }
 AMD_ENV = {
     "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/radeon_icd.json",
@@ -947,9 +951,18 @@ def looks_chromium(app, argv):
     if argv:
         resolved = shutil.which(argv[0]) or argv[0]
         try:
-            exe_dir = Path(resolved).resolve().parent
+            exe = Path(resolved).resolve()
+            exe_dir = exe.parent
             if (exe_dir / "resources" / "app.asar").is_file() or (exe_dir / "chrome-sandbox").is_file():
                 return True
+            # Detect shell-wrapped Electron/Chromium apps (e.g., Arch/AUR /usr/bin/pear-desktop
+            # invoking `exec electron42 /usr/lib/.../app.asar`).
+            if exe.is_file() and exe.stat().st_size <= 16384:
+                head = exe.read_bytes()
+                if head.startswith(b"#!"):
+                    script = head.decode("utf-8", errors="ignore").lower()
+                    if re.search(r"(?:\belectron\d*\b|\bchromium\b|\bchrome\b|\bnwjs\b|\.asar\b)", script):
+                        return True
         except OSError:
             pass
     return False
@@ -980,7 +993,14 @@ def wayland_argv(app, argv):
             out.append("--enable-gpu-rasterization")
         if not any(a == "--disable-gpu" or a == "--disable-zero-copy" or a == "--enable-zero-copy" for a in out):
             out.append("--enable-zero-copy")
-        wanted_features = ("WaylandWindowDecorations", "VaapiVideoDecodeLinuxGL", "AcceleratedVideoDecodeLinuxGL")
+        if not any(a == "--disable-gpu" or a == "--disable-accelerated-2d-canvas" or a == "--enable-accelerated-2d-canvas" for a in out):
+            out.append("--enable-accelerated-2d-canvas")
+        wanted_features = (
+            "WaylandWindowDecorations",
+            "CanvasOopRasterization",
+            "VaapiVideoDecodeLinuxGL",
+            "AcceleratedVideoDecodeLinuxGL",
+        )
         feat_idx = next((i for i, a in enumerate(out) if a.startswith("--enable-features=")), None)
         if feat_idx is not None:
             existing = set(out[feat_idx].split("=", 1)[1].split(","))

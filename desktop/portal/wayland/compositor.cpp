@@ -98,6 +98,7 @@ static bool publish(int dir,const QByteArray& name,const QByteArray& bytes) {
 #include "pointer.h"
 #include "selection.h"
 #include "activation.h"
+#include "presentation.h"
 #include <QtWaylandCompositor/QWaylandDrag>
 #include <QtWaylandCompositor/private/qwaylandsurface_p.h>
 #include <QtWaylandCompositor/private/qwaylandseat_p.h>
@@ -139,6 +140,7 @@ struct Portal : QObject {
     PointerBridge pointer;
     SelectionBridge selection;
     Activation activation;
+    Presentation presentation;
     QWaylandOutput* output=nullptr;
     QWaylandSeat* seat=nullptr;
     // QtWaylandCompositor (including Qt 6.12) still advertises a v4 wl_seat
@@ -260,6 +262,11 @@ struct Portal : QObject {
         if(portal->framedSeat && msg->arguments_count==0 &&
            !strcmp(msg->message->name,"release") && !strcmp(wl_resource_get_class(msg->resource),"wl_seat")){
             SeatRelease::schedule(portal->comp.display(),msg->resource);
+            return;
+        }
+        if(msg->arguments_count==0 && !strcmp(msg->message->name,"commit") &&
+           !strcmp(wl_resource_get_class(msg->resource),"wl_surface")){
+            portal->presentation.commit(msg->resource);
             return;
         }
         if(msg->arguments_count==2 && !strcmp(msg->message->name,"grab") &&
@@ -448,6 +455,8 @@ struct Portal : QObject {
                 readEvents();wl_display_flush_clients(comp.display());
             });
         }
+        const long period=(1000000000L+hz/2)/hz;
+        presentation.setup(comp.display(),output,static_cast<uint32_t>(period));
         // The interval in milliseconds (e.g. 14 for 72 Hz) drifts from the
         // advertised output rate. A periodic monotonic timer keeps its phase
         // through ordinary scheduling jitter, without a polling loop.
@@ -463,6 +472,7 @@ struct Portal : QObject {
                 // initial mapping alone must not defer the next commit.
                 w.sentOnCommit=w.sentOnCommit && w.sent!=sent;
             }
+            presentation.present();
             output->sendFrameCallbacks();
             wl_display_flush_clients(comp.display());
         };
@@ -473,7 +483,6 @@ struct Portal : QObject {
             connect(&tick,&QTimer::timeout,this,pump);
             tick.start(std::max(1,(1000+hz/2)/hz));
         };
-        const long period=(1000000000L+hz/2)/hz;
         const itimerspec when{{0,period},{0,period}};
         frameClock=timerfd_create(CLOCK_MONOTONIC,TFD_NONBLOCK|TFD_CLOEXEC);
         if(frameClock<0 || timerfd_settime(frameClock,0,&when,nullptr)<0){
@@ -624,6 +633,7 @@ struct Portal : QObject {
         for(auto& [sub,x]:windows)if(x.container==id)children.push_back(sub);
         for(auto sub:children)remove(sub);
         unpublish(w,true);
+        presentation.discardSurface(w.surface);
         if(w.view) {w.view->setSurface(nullptr);w.view->deleteLater();}
         windows.erase(i);
         fprintf(stderr,"wayland toplevel %d removed\n",id);

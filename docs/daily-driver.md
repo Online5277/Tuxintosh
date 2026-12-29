@@ -42,7 +42,10 @@ This document summarizes the performance, graphics, hardware-control, and Linux-
   - **Keyboard Backlight (`Fn+F2`/`F3`), Aura RGB (`Fn+F4` / `XF86Launch4`), Performance Profile (`Fn+F5` / `XF86Fn_F5`), Display Switch (`Fn+F9`), and Armoury Crate / ROG key (`XF86Launch3`).**
 
 ### 5. Linux App Bridge, USB Volumes, DMG Opener & Reliability
-- **Linux App Portal & Electron Fixes (`desktop/portal/`, `desktop/linux-apps`):** Advertises `wl_seat` v5 (fixes Chromium/Electron/Antigravity/Brave mouse-wheel scrolling) and `wl_data_device_manager` v3 (fixes Kitty 0.51+), off-main-thread Metal rendering, seamless bidirectional clipboard, ghost-popup cleanup on close, MRU focus handoff on app exit, and re-acquiring input capture on mouse click in `PanelView`.
+- **Linux App Portal & Electron Fixes (`desktop/portal/`, `desktop/linux-apps`):**
+  - Advertises **`wp_presentation` (`presentation-time` v2)** (`desktop/portal/wayland/presentation.h`) with monotonic `CLOCK_MONOTONIC` timestamps and exact host refresh intervals (`6.06 ms` @ 165 Hz), unlocking full high-refresh-rate `requestAnimationFrame`, scrolling, and WebGL in all Chromium/Electron/Firefox/GTK4/Qt6 apps instead of Chromium's 60 Hz fallback.
+  - Auto-detects shell-wrapped Arch/AUR Electron & Chromium apps (e.g., Pear Desktop, Vesktop, Obsidian, Cursor) in `looks_chromium()`, enables GPU rasterization, zero-copy, accelerated 2D canvas, and `CanvasOopRasterization` (eliminating WebGL2-to-2D-canvas CPU readbacks for visualizers like Butterchurn), and enables a 4 GiB persistent NVIDIA GL shader disk cache (`__GL_SHADER_DISK_CACHE=1`).
+  - Advertises `wl_seat` v5 (fixes Chromium/Electron/Antigravity/Brave mouse-wheel scrolling) and `wl_data_device_manager` v3 (fixes Kitty 0.51+), off-main-thread Metal rendering, seamless bidirectional clipboard, ghost-popup cleanup on close, MRU focus handoff on app exit, and re-acquiring input capture on mouse click in `PanelView`.
 - **Removable USB Auto-Mount & Eject (`scripts/usb_volumes.py`, `scripts/disk-images.py`):** Automatically surfaces removable USB partitions cleanly on the macOS Desktop / Finder and supports DMG mounting without `MacOSX.sdk`.
 - **Faster App Indexing & Spotlight (`desktop/index/`):** Memory-mapped SQLite, parallel desktop/icon extraction, and low-latency search queries.
 
