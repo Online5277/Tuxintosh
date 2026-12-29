@@ -223,8 +223,22 @@ struct Broker:GPU{
             validate(f);waitWriter(fd.fd);
             if(direct && leases.size()<24 && !f.flags && f.mod!=DRM_FORMAT_MOD_INVALID &&
                (f.format==DRM_FORMAT_XRGB8888 || f.format==DRM_FORMAT_ARGB8888)){
+                // If this surface produces faster than the Mac host consumes,
+                // release older unconsumed leases immediately (keeping the most
+                // recent prior one in case SurfaceHost already read its json) so
+                // swapchain buffers return in <1ms without 9MB GPU2 snapshot churn.
+                int kept=0;
+                for(auto it=leases.end();it!=leases.begin();){
+                    --it;
+                    if(it->consumer<0 && it->frame.session==f.session && it->frame.id==f.id){
+                        if(++kept>1){
+                            release(*it);
+                            it=leases.erase(it);
+                        }
+                    }
+                }
                 Ack a{{'R','D','Y','2'},f.id,f.seq};sendfd(sock,&a,sizeof a);
-                leases.push_back({f,std::move(fd),sock,-1,Clock::now()+std::chrono::milliseconds(150)});
+                leases.push_back({f,std::move(fd),sock,-1,Clock::now()+std::chrono::milliseconds(500)});
                 return true;
             }
             push(f,std::move(fd));

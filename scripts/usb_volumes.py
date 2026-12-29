@@ -121,12 +121,64 @@ class UsbVolumes:
     def __init__(self, root, volume_bin):
         self.root = Path(root).resolve(strict=True)
         self.vols = self.root / "Volumes"
+        self.desktop = self.root / "Users" / "darwin" / "Desktop"
         self.volume_bin = Path(volume_bin)
         self.live = {}       # key=(dev, uuid) -> dict
         self.ejected = set() # set of (dev, uuid) keys ejected by user while still plugged
         self.failed = {}     # key -> retry_after monotonic timestamp
         self.next_tag = 800001
         self.last_scan = 0.0
+        self._pruned_stale = False
+
+    def _create_desktop_link(self, vol_name):
+        if not self.desktop.is_dir():
+            return None
+        target = f"/Volumes/{vol_name}"
+        candidates = [vol_name, f"{vol_name} (USB)"] + [
+            f"{vol_name} (USB {idx})" for idx in range(2, 20)
+        ]
+        for cand in candidates:
+            link = self.desktop / cand
+            try:
+                if link.is_symlink():
+                    if os.readlink(link) == target:
+                        return link
+                    continue
+                if link.exists():
+                    continue
+                os.symlink(target, link)
+                return link
+            except OSError:
+                continue
+        return None
+
+    @staticmethod
+    def _remove_desktop_link(link, target_mount):
+        if not link:
+            return
+        with contextlib.suppress(OSError):
+            if link.is_symlink() and os.readlink(link) == target_mount:
+                link.unlink()
+
+    def _prune_stale_desktop_links(self):
+        if self._pruned_stale or not self.desktop.is_dir():
+            return
+        self._pruned_stale = True
+        live_mounts = {item["mount"] for item in self.live.values()}
+        with contextlib.suppress(OSError):
+            for entry in self.desktop.iterdir():
+                if not entry.is_symlink():
+                    continue
+                try:
+                    target = os.readlink(entry)
+                except OSError:
+                    continue
+                if not target.startswith("/Volumes/") or target in live_mounts:
+                    continue
+                host_target = self.root / target.lstrip("/")
+                if not host_target.exists():
+                    with contextlib.suppress(OSError):
+                        entry.unlink()
 
     def available(self):
         return (self.volume_bin.is_file() and os.access(self.volume_bin, os.X_OK)
@@ -179,6 +231,7 @@ class UsbVolumes:
         if not lazy and self._mount_active(point, tag):
             return False
         self._stop_worker(item["worker"])
+        self._remove_desktop_link(item.get("desktop_link"), item.get("mount"))
         with contextlib.suppress(OSError):
             if point.exists() and not self._mount_active(point, tag):
                 point.rmdir()
@@ -220,6 +273,7 @@ class UsbVolumes:
                      and self._mount_active(point, tag))
             if not ready:
                 raise RuntimeError("usb bridge not ready")
+            desktop_link = self._create_desktop_link(point.name)
             item = {
                 "key": key,
                 "dev": info["dev"],
@@ -228,6 +282,7 @@ class UsbVolumes:
                 "guest_dev": f"/dev/disk{tag}",
                 "mount": f"/Volumes/{point.name}",
                 "path": point,
+                "desktop_link": desktop_link,
                 "worker": worker,
             }
             self.live[key] = item
@@ -249,6 +304,7 @@ class UsbVolumes:
         if not force and now - self.last_scan < 1.2:
             return
         self.last_scan = now
+        self._prune_stale_desktop_links()
         parts = discover_usb_partitions()
         present = {}
         for info in parts:

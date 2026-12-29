@@ -1,6 +1,8 @@
 import importlib.util
 import json
+import os
 import pathlib
+import tempfile
 import unittest
 from unittest import mock
 
@@ -77,6 +79,38 @@ class TestUsbVolumes(unittest.TestCase):
         self.assertEqual(usb_volumes._safe_label("My/USB:Drive", "fallback"), "My USB Drive")
         self.assertEqual(usb_volumes._safe_label("Sneaky.app", "USB SanDisk"), "USB SanDisk")
         self.assertEqual(usb_volumes._safe_label("", "7F7A-C416"), "7F7A-C416")
+
+    def test_desktop_link_creation_cleanup_and_stale_pruning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            desktop = root / "Users" / "darwin" / "Desktop"
+            desktop.mkdir(parents=True)
+            (root / "Volumes").mkdir()
+            mgr = usb_volumes.UsbVolumes(root, root / "linux-volume")
+
+            # Existing user file with same name is never overwritten.
+            existing = desktop / "SanDisk"
+            existing.write_text("user note")
+            link = mgr._create_desktop_link("SanDisk")
+            self.assertEqual(link, desktop / "SanDisk (USB)")
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(os.readlink(link), "/Volumes/SanDisk")
+            self.assertEqual(existing.read_text(), "user note")
+
+            # Removal only deletes matching symlinks.
+            mgr._remove_desktop_link(link, "/Volumes/Other")
+            self.assertTrue(link.is_symlink())
+            mgr._remove_desktop_link(link, "/Volumes/SanDisk")
+            self.assertFalse(link.exists())
+
+            # Stale broken symlink to /Volumes/* is pruned; valid user symlinks stay.
+            stale = desktop / "OldUSB"
+            os.symlink("/Volumes/OldUSB", stale)
+            keep = desktop / "UserLink"
+            os.symlink("/Users/darwin/Documents", keep)
+            mgr._prune_stale_desktop_links()
+            self.assertFalse(stale.exists())
+            self.assertTrue(keep.is_symlink())
 
 
 if __name__ == "__main__":

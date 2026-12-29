@@ -1,13 +1,32 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Only key-window Edit gestures access the pasteboard. All potentially long
-// FIFO transfers run on a private serial worker, never on AppKit's run loop.
+// Bidirectional clipboard bridge between macOS NSPasteboard and this Linux
+// application's isolated Wayland compositor. Handles both explicit Cmd+C/V
+// gestures and seamless automatic sync (Ctrl+C/V, right-click Copy/Paste,
+// KeePassXC Copy Password/Username buttons, and macOS Screenshots).
 #include "../ClipboardWire.h"
 #include "ClipboardImage.h"
 _Static_assert(sizeof(ClipPacket)==4096,"clipboard wire");
+typedef struct {
+    uint32_t magic;
+    uint32_t surface;
+    uint32_t kind;
+    uint32_t size;
+    uint64_t seq;
+} ClipSyncHeader;
+static const uint32_t kClipSyncMagic=0x4353594Eu;
 static BOOL terminal;
 static int clipRead=-1;
 static unsigned clipTarget;
 static double clipExpiry;
+static NSInteger lastSyncedBoard=-1;
+static unsigned lastSyncedSurface=0;
+static unsigned syncPendingRetries=0;
+static NSInteger syncPendingBoard=-1;
+static BOOL syncInFlight=NO;
+static uint64_t lastSyncSeq=0;
+static double nextSyncPoll=0;
+static struct timespec lastSyncMtime={0,0};
+static ino_t lastSyncIno=0;
 @interface TuxClipJob : NSObject
 @property(atomic) BOOL cancelled;
 @property(nonatomic,weak) NSWindow *owner;
@@ -95,6 +114,8 @@ static void applyCopy(NSData *bytes,unsigned kind){
         [item setData:bytes forType:NSPasteboardTypePNG];
         [item setData:tiff forType:NSPasteboardTypeTIFF];
         [board clearContents];[board writeObjects:@[item]];
+        lastSyncedBoard=board.changeCount;
+        syncPendingRetries=0;
         return;
     }
     if(memchr(bytes.bytes,0,bytes.length))return;
@@ -110,9 +131,15 @@ static void applyCopy(NSData *bytes,unsigned kind){
                url.user || url.password || url.port || url.query || url.fragment)return;
             [urls addObject:url];
         }
-        if(urls.count){[board clearContents];[board writeObjects:urls];}
+        if(urls.count){
+            [board clearContents];[board writeObjects:urls];
+            lastSyncedBoard=board.changeCount;
+            syncPendingRetries=0;
+        }
     }else{
         [board clearContents];[board setString:text forType:NSPasteboardTypeString];
+        lastSyncedBoard=board.changeCount;
+        syncPendingRetries=0;
     }
 }
 static BOOL beginCopy(unsigned surface){
@@ -147,7 +174,9 @@ static NSData *pasteData(unsigned *kind){
     }
     if([board.types containsObject:NSPasteboardTypePNG] || [board.types containsObject:NSPasteboardTypeTIFF]){
         *kind=ClipPNG;
-        NSData *image=imageData([board dataForType:NSPasteboardTypePNG] ?: [board dataForType:NSPasteboardTypeTIFF],YES);
+        NSData *raw=[board dataForType:NSPasteboardTypePNG] ?: [board dataForType:NSPasteboardTypeTIFF];
+        if(!raw.length)return nil;
+        NSData *image=imageData(raw,YES);
         if(image.length>clipLimit(*kind) || !clipPNG(image.bytes,(uint32_t)image.length))return nil;
         return image;
     }
@@ -187,6 +216,8 @@ static BOOL pasteText(unsigned surface){
     TuxClipJob *job=newClip(surface,YES);
     if(!job)return NO;
     job.kind=kind;
+    lastSyncedBoard=NSPasteboard.generalPasteboard.changeCount;
+    lastSyncedSurface=surface;
     dispatch_async(clipQueue(),^{
         @autoreleasepool{
             BOOL sent=sendPaste(job,data);
@@ -201,4 +232,87 @@ static BOOL pasteText(unsigned surface){
         }
     });
     return YES;
+}
+// Consume spontaneous Linux copies (Ctrl+C, right-click Copy, KeePassXC Copy
+// buttons) published atomically to input/clip-sync and mirror to NSPasteboard.
+static void pollSyncCopy(void){
+    double now=CACurrentMediaTime();
+    if(now<nextSyncPoll)return;
+    nextSyncPoll=now+0.04;
+    char path[PATH_MAX];
+    int n=snprintf(path,sizeof path,"%s/input/clip-sync",root.fileSystemRepresentation);
+    if(n<0 || n>=(int)sizeof path)return;
+    struct stat st;
+    if(stat(path,&st)!=0 || !S_ISREG(st.st_mode) || st.st_size<(off_t)sizeof(ClipSyncHeader))return;
+    if(st.st_ino==lastSyncIno &&
+       st.st_mtimespec.tv_sec==lastSyncMtime.tv_sec &&
+       st.st_mtimespec.tv_nsec==lastSyncMtime.tv_nsec)return;
+    lastSyncIno=st.st_ino;
+    lastSyncMtime=st.st_mtimespec;
+    int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    if(fd<0)return;
+    ClipSyncHeader hdr;
+    ssize_t got=read(fd,&hdr,sizeof hdr);
+    if(got!=(ssize_t)sizeof hdr || hdr.magic!=kClipSyncMagic || hdr.seq<=lastSyncSeq ||
+       !hdr.size || hdr.size>clipLimit(hdr.kind) ||
+       (uint64_t)st.st_size!=sizeof(hdr)+hdr.size){
+        close(fd);return;
+    }
+    NSMutableData *payload=[NSMutableData dataWithLength:hdr.size];
+    size_t off=0;
+    while(off<hdr.size){
+        ssize_t k=read(fd,(char *)payload.mutableBytes+off,hdr.size-off);
+        if(k<0 && errno==EINTR)continue;
+        if(k<=0){close(fd);return;}
+        off+=(size_t)k;
+    }
+    close(fd);
+    lastSyncSeq=hdr.seq;
+    applyCopy(payload,hdr.kind);
+}
+// Mirror macOS NSPasteboard (including Screenshots, KeePassXC copies, and
+// Finder copies) into the focused Linux window so Ctrl+V and right-click Paste
+// work without requiring Cmd+V.
+static void syncPasteboardToSurface(unsigned surface,NSWindow *owner,BOOL force){
+    if(!surface || !owner || !NSApp.active || owner!=NSApp.keyWindow)return;
+    if(currentClip || syncInFlight)return;
+    NSPasteboard *board=NSPasteboard.generalPasteboard;
+    NSInteger count=board.changeCount;
+    if(!force && count==lastSyncedBoard && surface==lastSyncedSurface && !syncPendingRetries)return;
+    if(count!=syncPendingBoard){
+        syncPendingBoard=count;
+        syncPendingRetries=16;
+    }
+    unsigned kind=0;
+    NSData *data=pasteData(&kind);
+    if(!data.length || data.length>clipLimit(kind)){
+        // Apple Screenshots may bump changeCount before writing TIFF/PNG data.
+        if(syncPendingRetries>0){
+            syncPendingRetries--;
+            return;
+        }
+        lastSyncedBoard=count;
+        lastSyncedSurface=surface;
+        return;
+    }
+    int fd=clipboardPipe("clip-in",O_WRONLY);
+    if(fd<0)return;
+    TuxClipJob *job=[TuxClipJob new];
+    job.surface=surface;job.fd=fd;job.owner=owner;job.kind=kind;
+    job.token=1+arc4random_uniform(INT_MAX-1);
+    syncInFlight=YES;
+    syncPendingRetries=0;
+    lastSyncedBoard=count;
+    lastSyncedSurface=surface;
+    dispatch_async(clipQueue(),^{
+        @autoreleasepool{
+            BOOL sent=sendPaste(job,data);
+            close(job.fd);
+            dispatch_async(dispatch_get_main_queue(),^{
+                syncInFlight=NO;
+                if(sent && !currentClip && NSApp.active && job.owner.keyWindow && job.owner==NSApp.keyWindow)
+                    input(job.surface,"syncpaste %u",job.token);
+            });
+        }
+    });
 }

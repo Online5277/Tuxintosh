@@ -102,6 +102,7 @@ static bool publish(int dir,const QByteArray& name,const QByteArray& bytes) {
 #include <QtWaylandCompositor/private/qwaylandsurface_p.h>
 #include <QtWaylandCompositor/private/qwaylandseat_p.h>
 #include <QtWaylandCompositor/private/qwldatadevice_p.h>
+#include <QtWaylandCompositor/private/qwaylandxdgshell_p.h>
 struct Window {
     int id=0,container=0,sibling=0,stackRevision=0;
     QPoint position;
@@ -123,7 +124,7 @@ struct Window {
     bool opaque=false;
     QByteArray prefix;
     bool metadata=true, published=false, dma=false, retry=false;
-    bool redrawQueued=false, sentOnCommit=false, dismissed=false;
+    bool redrawQueued=false, sentOnCommit=false, dismissed=false, grabbed=false;
     qint64 seq=0,sent=0;
 };
 struct Portal : QObject {
@@ -247,6 +248,18 @@ struct Portal : QObject {
         if(portal->framedSeat && msg->arguments_count==0 &&
            !strcmp(msg->message->name,"release") && !strcmp(wl_resource_get_class(msg->resource),"wl_seat")){
             SeatRelease::schedule(portal->comp.display(),msg->resource);
+            return;
+        }
+        if(msg->arguments_count==2 && !strcmp(msg->message->name,"grab") &&
+           !strcmp(wl_resource_get_class(msg->resource),"xdg_popup")){
+            if(auto* res=QtWaylandServer::xdg_popup::Resource::fromResource(msg->resource)){
+                for(auto& [id,w]:portal->windows){
+                    if(w.popup &&
+                       static_cast<QtWaylandServer::xdg_popup*>(QWaylandXdgPopupPrivate::get(w.popup))==res->xdg_popup_object){
+                        w.grabbed=true;break;
+                    }
+                }
+            }
             return;
         }
         if(msg->arguments_count!=4 ||
@@ -401,7 +414,7 @@ struct Portal : QObject {
             });
             p->sendConfigure(QRect(p->unconstrainedPosition(),p->positionerSize()));
         });
-        selection.setup(input);
+        selection.setup(input,comp.display());
         activation.setup(comp.display(),[this]()->QWaylandSurface*{
             auto i=windows.find(keyboard);return i==windows.end()?nullptr:i->second.surface.data();
         },[this](QWaylandSurface* s){
@@ -622,9 +635,10 @@ struct Portal : QObject {
     }
     bool dismiss(Window& w){
         if(!w.popup || !w.published || w.dismissed)return false;
-        // A tooltip may have an explicitly empty input region. It must
-        // never swallow clicks intended for its owner.
-        const bool interactive=w.surface && !QWaylandSurfacePrivate::get(w.surface)->inputRegion.isEmpty();
+        // Non-grabbing tooltips and tab hover cards (e.g. Chromium/Brave) must
+        // dismiss without swallowing clicks intended for their owner window.
+        const bool interactive=w.grabbed && w.surface &&
+            !QWaylandSurfacePrivate::get(w.surface)->inputRegion.isEmpty();
         w.dismissed=true;
         w.popup->sendPopupDone();
         return interactive;
@@ -693,6 +707,7 @@ struct Portal : QObject {
             releaseButtons();clearPointerFocus();mouse=0;
         }
         keyboard=id;
+        selection.setFocus(target,id);
         if(configurePrevious && old && windows.count(old))configure(windows.at(old),windows.at(old).configured);
         if(id)configure(windows.at(id),windows.at(id).configured);
         syncPointer();
@@ -866,6 +881,9 @@ struct Portal : QObject {
         if(op=="copy" && args.size()==3 && keyboard==w.id && n[2]>0){
             selection.arm(w.surface,w.id,n[2]);return;
         }
+        if(op=="syncpaste" && args.size()==3 && keyboard==w.id && n[2]>0){
+            selection.paste(w.surface,w.id,n[2],false);return;
+        }
         if(op=="paste" && args.size()==4 && keyboard==w.id && n[2]>0 && (n[3]==0 || n[3]==1)){
             if(!selection.paste(w.surface,w.id,n[2]))return;
             // Long transfers complete after AppKit restored physical Super.
@@ -936,10 +954,10 @@ struct Portal : QObject {
         if(pointer.captured() && mouse!=w.id &&
            (!windows.count(mouse) || root(mouse)!=root(w.id)))return;
         const bool press=button && n[3];
-        // A second down of a held button indicates a missing release
-        // (menu, external picker or interrupted native drag). Repair the
-        // old grab before routing this event, including across roots.
-        if(press && buttons.count(n[2]))releaseButtons();
+        // A second down of a held button or a fresh press during an active drag
+        // indicates a missing release (menu, tab detach, popup or external picker).
+        // Repair the old grab before routing this event so input never freezes.
+        if(press && (buttons.count(n[2]) || dragOrigin))releaseButtons();
         if(dragOrigin && (!buttons.count(272) || !surfaceId(dragOrigin) ||
                          (dragSource.supplied && !dragSource.handle)))releaseButtons();
         if(dragOrigin){
