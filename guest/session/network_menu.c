@@ -14,6 +14,9 @@ extern int getppid(void);
 extern void _exit(int);
 extern void CFRelease(const void*);
 extern int open(const char*, int, ...);
+extern long read(int, void*, unsigned long);
+extern int close(int);
+extern int unlink(const char*);
 
 static int g_menu_log_fd = 2;
 
@@ -160,6 +163,39 @@ static const char* display(const char* state) {
     if (!strcmp(state, labels[i][0])) return labels[i][1];
   return "Unknown";
 }
+static void poll_host_launch(void* timer, void* context) {
+  (void)timer;
+  (void)context;
+  if (getppid() != owner) _exit(0);
+  // O_RDONLY (0) | O_NONBLOCK (0x4) | O_NOFOLLOW (0x100) | O_CLOEXEC (0x1000000) on Darwin
+  static const char req_path[] = "/Library/Application Support/Apfelkern/host-launch";
+  int fd = open(req_path, 0 | 0x4 | 0x100 | 0x1000000);
+  if (fd < 0) return;
+  char buf[256];
+  long n = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  unlink(req_path);
+  if (n <= 0) return;
+  while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) --n;
+  buf[n] = '\0';
+  // Allow only clean /Applications/*.app bundle paths (no traversal).
+  if (n < 19 || memcmp(buf, "/Applications/", 14) != 0 || memcmp(buf + n - 4, ".app", 4) != 0) return;
+  for (long i = 0; i + 1 < n; ++i)
+    if (buf[i] == '.' && buf[i + 1] == '.') return;
+  void* pool = pool_push();
+  id nsurl = get_class("NSURL");
+  id ws_cls = get_class("NSWorkspace");
+  if (nsurl && ws_cls) {
+    id url = ((id (*)(id, id, id))message)(nsurl, sel("fileURLWithPath:"), str(buf));
+    id ws = send(ws_cls, "sharedWorkspace");
+    if (url && ws) {
+      ((signed char (*)(id, id, id))message)(ws, sel("openURL:"), url);
+      dprintf(g_menu_log_fd, "apfelkern-session: host-launch opened %s\n", buf);
+    }
+  }
+  pool_pop(pool);
+}
+
 static void update(void* timer, void* context) {
   (void)timer;
   (void)context;
@@ -272,6 +308,8 @@ int network_menu(void) {
   void* timer = create(0, now() + 2, 2, 0, 0, update, 0);
   if (!timer) return 1;
   add(loop(), timer, *modes);
+  void* launch_timer = create(0, now() + 0.2, 0.15, 0, 0, poll_host_launch, 0);
+  if (launch_timer) add(loop(), launch_timer, *modes);
   // Register Finder in LaunchServices' foreground MRU stack once Aqua & Finder are up,
   // and pre-warm this process's cached Finder PSN so SkyLight death callbacks are < 0.2 ms.
   prewarm_finder_cache();
