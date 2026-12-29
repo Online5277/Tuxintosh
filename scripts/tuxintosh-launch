@@ -696,7 +696,7 @@ def run_desktop(args, monitor, lock, previous):
     else:
         cmd.extend(["--fullscreen-output", monitor] if monitor else ["--fullscreen"])
     kernel = APP.parent.parent / "kernel/ikernel"
-    host = window = audio = mic = radio = disks = speaker_dir = apps = portal_dir = None
+    host = window = audio = battery = mic = radio = disks = speaker_dir = apps = portal_dir = None
     desktop=None
     resources = contextlib.ExitStack()
     boot = pc = window_fd = None
@@ -848,6 +848,27 @@ def run_desktop(args, monitor, lock, previous):
                 audio = SpeakerClient(player, socket_path)
             except OSError as exc:
                 note(f"Audio output unavailable: {exc}")
+        bat_helper = HERE / "bin/host-battery.py"
+        if not bat_helper.is_file():
+            bat_helper = PROJECT / "scripts/host-battery.py"
+        if bat_helper.is_file() and host is not None and os.environ.get("TUX_BATTERY", "1") != "0":
+            try:
+                bat_mod = runpy.run_path(str(bat_helper))
+                if bat_mod["has_system_battery"]():
+                    if speaker_dir is None:
+                        base = os.environ.get("XDG_RUNTIME_DIR")
+                        if not base or not os.path.isabs(base) or len(os.fsencode(base)) > 65:
+                            base = "/tmp"
+                        speaker_dir = tempfile.TemporaryDirectory(prefix="apfelkern-", dir=base)
+                    bat_sock = os.path.join(speaker_dir.name, "battery")
+                    cmd.extend(["--kernel-arg=--battery-socket", "--kernel-arg=" + bat_sock])
+                    battery = subprocess.Popen(
+                        ["/usr/bin/python3", "-I", str(bat_helper),
+                         "--socket", bat_sock, "--watch-pid", str(os.getpid())],
+                        stdin=subprocess.DEVNULL,
+                    )
+            except (OSError, KeyError, RuntimeError) as exc:
+                note(f"Battery reporting unavailable: {exc}")
         bridge = HERE / "bin/microphone.py"
         if bridge.is_file() and host is not None and os.environ.get("TUX_MIC_SOURCE"):
             try:
@@ -964,6 +985,7 @@ def run_desktop(args, monitor, lock, previous):
             shutil.rmtree(portal_dir, ignore_errors=True)
         if audio is not None:
             audio.close()
+        stop(battery)
         stop(mic)
         stop(radio)
         stop(disks)

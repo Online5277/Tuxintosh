@@ -162,20 +162,32 @@ class Services:
         if self.resident(inst):self.tray.send({'raise':inst.service_token})
 
     def tick(self,now,starting=False):
-        if self.env is None:return
+        if self.env is None:
+            if (self.enabled() and os.environ.get('TUX_SYSTEM_CONTROLS','1')!='0' and
+                    os.environ.get('DBUS_SESSION_BUS_ADDRESS','').startswith(('unix:path=','unix:abstract='))):
+                self.env=os.environ.copy()
+            else:
+                return
+        keep_tray = os.environ.get('TUX_SYSTEM_CONTROLS','1')!='0'
         if not self.apps and not starting:
             if not self.idle:self.idle=now+8
             if now>=self.idle:
-                self.close()
-                return
+                if keep_tray:
+                    self.volume.close()
+                    self.playback.close()
+                else:
+                    self.close()
+                    return
         if now>=self.next_check:
             if not self.enabled():
                 self.close()
                 return
             self.next_check=now+2
-        self.playback.tick(self.env)
+        if self.apps or starting:
+            self.playback.tick(self.env)
         for w in self.workers:
-            if w.process is None and (now<w.retry or (not starting and not self.apps)):continue
+            allow_idle = (w is self.tray and keep_tray)
+            if w.process is None and (now<w.retry or (not starting and not self.apps and not allow_idle)):continue
             try:
                 if not w.process:
                     w.start(self.box,self.env)

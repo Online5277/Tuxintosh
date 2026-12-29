@@ -25,6 +25,21 @@ class PanelDamage {
   ~PanelDamage() { releaseImage(); }
 
   void reset() { screen_width_ = screen_height_ = 0; }
+  uint32_t screenWidth() const { return screen_width_; }
+  uint32_t screenHeight() const { return screen_height_; }
+
+  // Seed the snapshot from an already-copied tight BGRX buffer (width * height * 4)
+  // after a direct-to-SHM fast-path burst so the next capture() can accurately
+  // detect when a fullscreen 3D workload returns to partial or idle updates.
+  bool seedSnapshot(uint32_t w, uint32_t h, const uint8_t* tight_bgrx) {
+    const size_t total = size_t{w} * h * 4;
+    if (!tight_bgrx || !w || !h || !allocImage(total)) return false;
+    screen_width_ = w;
+    screen_height_ = h;
+    row_.resize(size_t{w} * 4);
+    memcpy(image_ptr_, tight_bgrx, total);
+    return true;
+  }
 
   // The scanout is held only during capture. Skip unchanged rows, including their
   // padding, and widen the rectangle only for differences outside the bounds so far.

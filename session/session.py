@@ -442,10 +442,55 @@ class Controller:
             self.boot_mac()
 
 
+def adjust_brightness(delta_text):
+    """Step the laptop internal backlight via systemd-logind (no sudo)."""
+    try:
+        delta = int(delta_text)
+    except ValueError:
+        return 64
+    bl_root = Path('/sys/class/backlight')
+    try:
+        devs = sorted(p for p in bl_root.iterdir() if p.is_dir())
+    except OSError:
+        return 1
+    if not devs:
+        return 1
+    order = {'raw': 0, 'platform': 1, 'firmware': 2}
+    def rank(entry):
+        try:
+            kind = (entry / 'type').read_text().strip()
+        except OSError:
+            kind = ''
+        return (order.get(kind, 3), entry.name)
+    dev = min(devs, key=rank)
+    try:
+        max_val = int((dev / 'max_brightness').read_text().strip())
+        cur_val = int((dev / 'brightness').read_text().strip())
+    except (OSError, ValueError):
+        return 1
+    if max_val <= 0:
+        return 1
+    cur_pct = round(max(0, min(max_val, cur_val)) * 100 / max_val)
+    target_pct = max(2, min(100, cur_pct + delta))
+    raw = max(1 if max_val >= 20 else 0, min(max_val, round(target_pct * max_val / 100)))
+    try:
+        res = subprocess.run(
+            ['/usr/bin/busctl', 'call', 'org.freedesktop.login1',
+             '/org/freedesktop/login1/session/auto', 'org.freedesktop.login1.Session',
+             'SetBrightness', 'ssu', 'backlight', dev.name, str(raw)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=2)
+        return 0 if res.returncode == 0 else 1
+    except (OSError, subprocess.SubprocessError):
+        return 1
+
+
 def main():
     os.umask(0o077)
     if os.getuid() == 0 or os.getuid() != os.geteuid():
         return 77
+    if len(sys.argv) == 3 and sys.argv[1] == 'brightness':
+        return adjust_brightness(sys.argv[2])
     if len(sys.argv) != 2:
         return 64
     if sys.argv[1] == 'hold-display':

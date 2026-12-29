@@ -351,6 +351,31 @@ void* serve_client(void* arg) {
   bool shm_offered = false;
   uint32_t shm_seq = 0;
   uint32_t shm_slot = 0;
+  uint32_t fast_streak = 0;
+  uint32_t fast_frames = 0;
+  uint64_t shm_stat_since = 0, shm_stat_frames = 0, shm_stat_fast = 0;
+  uint64_t shm_stat_dmg_ns = 0, shm_stat_cpy_ns = 0, shm_stat_waits = 0, shm_stat_bytes = 0;
+  auto record_shm_stats = [&](uint64_t now_ns, uint64_t dmg_ns, uint64_t cpy_ns,
+                              uint64_t bytes, uint32_t waits, bool fast) {
+    if (!shm_stat_since) shm_stat_since = now_ns;
+    ++shm_stat_frames;
+    if (fast) ++shm_stat_fast;
+    shm_stat_dmg_ns += dmg_ns;
+    shm_stat_cpy_ns += cpy_ns;
+    shm_stat_waits += waits;
+    shm_stat_bytes += bytes;
+    if (now_ns - shm_stat_since >= 2000000000ull) {
+      logf("panel shm: sent=%llu fast=%llu dmg_avg_us=%llu copy_avg_us=%llu avg_kib=%llu shm_waits=%llu",
+           (unsigned long long)shm_stat_frames,
+           (unsigned long long)shm_stat_fast,
+           (unsigned long long)(shm_stat_dmg_ns / shm_stat_frames / 1000),
+           (unsigned long long)(shm_stat_cpy_ns / shm_stat_frames / 1000),
+           (unsigned long long)(shm_stat_bytes / shm_stat_frames / 1024),
+           (unsigned long long)shm_stat_waits);
+      shm_stat_since = now_ns;
+      shm_stat_frames = shm_stat_fast = shm_stat_dmg_ns = shm_stat_cpy_ns = shm_stat_waits = shm_stat_bytes = 0;
+    }
+  };
   auto cleanup_shm = [&]() {
     if (!shm_path.empty()) {
       unlink(shm_path.c_str());
@@ -496,18 +521,102 @@ void* serve_client(void* arg) {
       if (!send_head[head]) continue;
       auto lock = g_scanout_lock[head].load();
       auto unlock = g_scanout_unlock[head].load();
+      if (!lock || !unlock) continue;
+#ifdef __x86_64__
+      // Wait for the next SHM ring slot before taking the scanout lock so we
+      // never stall the guest scanout producer if the host viewer lags behind.
+      uint32_t shm_waited = 0;
+      if (head == 0 && bgrx && shm_active && shm_base) {
+        auto* sh = reinterpret_cast<PanelShmHeader*>(shm_base);
+        const uint32_t prev_seq = sh->slot_seq[shm_slot];
+        if (prev_seq) {
+          for (int spin = 0; spin < 200; ++spin) {
+            const uint32_t done = __atomic_load_n(&sh->consumed_seq, __ATOMIC_ACQUIRE);
+            if (static_cast<int32_t>(done - prev_seq) >= 0) break;
+            ++shm_waited;
+            timespec ts{0, 50000};  // 50 us
+            nanosleep(&ts, nullptr);
+          }
+        }
+      }
+#endif
       Picture p;
-      if (!lock || !unlock || !lock(&p, head)) continue;
+      if (!lock(&p, head)) continue;
       auto& delta = damage[head];
       if (bgrx && !p.rgba16f) {
         timespec ts0{}, ts1{}, ts2{};
         clock_gettime(CLOCK_MONOTONIC, &ts0);
+#ifdef __x86_64__
+        // Direct-to-SHM fast path for sustained fullscreen 3D / video workloads:
+        // skip the 27.6 MiB/frame AVX-512 damage diff + snapshot copy and memcpy
+        // straight from the scanout into the SHM slot. Periodically re-seed the
+        // snapshot and probe one diff frame so idle/desktop transitions revert
+        // immediately to tight dirty-rect mode.
+        const size_t full_row_bytes = size_t{p.width} * 4;
+        const size_t full_bytes = full_row_bytes * p.height;
+        const bool try_fast =
+            head == 0 && shm_active && shm_base && fast_streak >= 2 && fast_frames < 31 &&
+            p.pixels && p.width && p.height &&
+            p.width == delta.screenWidth() && p.height == delta.screenHeight() &&
+            p.bytes_per_row >= full_row_bytes && full_bytes <= kPanelShmSlotBytes &&
+            p.width <= 0xffffu && p.height <= 0xffffu;
+        if (try_fast) {
+          auto* sh = reinterpret_cast<PanelShmHeader*>(shm_base);
+          const uint32_t slot = shm_slot;
+          shm_slot = (shm_slot + 1) % kPanelShmSlots;
+          uint8_t* dst = shm_base + kPanelShmHeaderBytes + size_t{slot} * kPanelShmSlotBytes;
+          if (p.bytes_per_row == full_row_bytes) {
+            memcpy(dst, p.pixels, full_bytes);
+          } else {
+            for (uint32_t i = 0; i < p.height; ++i)
+              memcpy(dst + size_t{i} * full_row_bytes, p.pixels + size_t{i} * p.bytes_per_row,
+                     full_row_bytes);
+          }
+          unlock();
+          clock_gettime(CLOCK_MONOTONIC, &ts1);
+          sent_hash[head] = 0;
+          const uint32_t frame_seq = ++shm_seq ? shm_seq : ++shm_seq;
+          sh->slot_seq[slot] = frame_seq;
+          __atomic_thread_fence(__ATOMIC_RELEASE);
+          const uint32_t update[8] = {
+              kPanelShm, kPanelShmFrame | (slot << 8), p.width, p.height,
+              frame_seq, 0u, 0u, (p.width & 0xffffu) | (p.height << 16)};
+          ok = write_all(fd, update, sizeof update);
+          if (++fast_frames == 31) delta.seedSnapshot(p.width, p.height, dst);
+          if (ok) {
+            clock_gettime(CLOCK_MONOTONIC, &ts2);
+            const uint64_t now_ns = uint64_t(ts2.tv_sec) * 1000000000ull + ts2.tv_nsec;
+            const uint64_t t0_ns = uint64_t(ts0.tv_sec) * 1000000000ull + ts0.tv_nsec;
+            const uint64_t t1_ns = uint64_t(ts1.tv_sec) * 1000000000ull + ts1.tv_nsec;
+            record_shm_stats(now_ns, 0, t1_ns > t0_ns ? t1_ns - t0_ns : 0, full_bytes, shm_waited, true);
+          }
+          continue;
+        }
+#endif
         const bool changed = delta.capture(p);
         unlock();
-        if (!changed) continue;
+        if (!changed) {
+#ifdef __x86_64__
+          if (head == 0) {
+            fast_streak = 0;
+            fast_frames = 0;
+          }
+#endif
+          continue;
+        }
         clock_gettime(CLOCK_MONOTONIC, &ts1);
         sent_hash[head] = 0;
 #ifdef __x86_64__
+        if (head == 0) {
+          fast_frames = 0;
+          const uint64_t dirty_px = uint64_t{delta.width} * delta.height;
+          const uint64_t total_px = uint64_t{p.width} * p.height;
+          if (dirty_px * 2 >= total_px) {
+            if (fast_streak < 2) ++fast_streak;
+          } else {
+            fast_streak = 0;
+          }
+        }
         const size_t row_bytes = size_t{delta.width} * 4;
         const size_t total_bytes = row_bytes * delta.height;
         if (head == 0 && shm_active && shm_base && total_bytes <= kPanelShmSlotBytes &&
@@ -515,18 +624,6 @@ void* serve_client(void* arg) {
           auto* sh = reinterpret_cast<PanelShmHeader*>(shm_base);
           const uint32_t slot = shm_slot;
           shm_slot = (shm_slot + 1) % kPanelShmSlots;
-          // Briefly yield only if the client is 3 full frames behind on this slot.
-          const uint32_t prev_seq = sh->slot_seq[slot];
-          uint32_t waited = 0;
-          if (prev_seq) {
-            for (int spin = 0; spin < 200; ++spin) {
-              const uint32_t done = __atomic_load_n(&sh->consumed_seq, __ATOMIC_ACQUIRE);
-              if (static_cast<int32_t>(done - prev_seq) >= 0) break;
-              ++waited;
-              timespec ts{0, 50000};  // 50 us
-              nanosleep(&ts, nullptr);
-            }
-          }
           uint8_t* dst = shm_base + kPanelShmHeaderBytes + size_t{slot} * kPanelShmSlotBytes;
           delta.copyTo(dst);
           const uint32_t frame_seq = ++shm_seq ? shm_seq : ++shm_seq;
@@ -541,22 +638,8 @@ void* serve_client(void* arg) {
             const uint64_t now_ns = uint64_t(ts2.tv_sec) * 1000000000ull + ts2.tv_nsec;
             const uint64_t t0_ns = uint64_t(ts0.tv_sec) * 1000000000ull + ts0.tv_nsec;
             const uint64_t t1_ns = uint64_t(ts1.tv_sec) * 1000000000ull + ts1.tv_nsec;
-            static uint64_t p_since = now_ns, p_frames = 0, p_dmg_ns = 0, p_cpy_ns = 0, p_waits = 0, p_bytes = 0;
-            ++p_frames;
-            if (t1_ns > t0_ns) p_dmg_ns += t1_ns - t0_ns;
-            if (now_ns > t1_ns) p_cpy_ns += now_ns - t1_ns;
-            p_waits += waited;
-            p_bytes += total_bytes;
-            if (now_ns - p_since >= 2000000000ull) {
-              logf("panel shm: sent=%llu dmg_avg_us=%llu copy_avg_us=%llu avg_kib=%llu shm_waits=%llu",
-                   (unsigned long long)p_frames,
-                   (unsigned long long)(p_dmg_ns / p_frames / 1000),
-                   (unsigned long long)(p_cpy_ns / p_frames / 1000),
-                   (unsigned long long)(p_bytes / p_frames / 1024),
-                   (unsigned long long)p_waits);
-              p_since = now_ns;
-              p_frames = p_dmg_ns = p_cpy_ns = p_waits = p_bytes = 0;
-            }
+            record_shm_stats(now_ns, t1_ns > t0_ns ? t1_ns - t0_ns : 0,
+                             now_ns > t1_ns ? now_ns - t1_ns : 0, total_bytes, shm_waited, false);
           }
           continue;
         }
