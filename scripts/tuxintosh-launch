@@ -273,6 +273,12 @@ def begin_gpu(addr, verbose, portal_dir=None, icd_path=None):
     env = dict(os.environ, HOME=str(home), XDG_CACHE_HOME=str(home / ".cache"),
                VK_DRIVER_FILES=icd, VK_ICD_FILENAMES=icd,
                REIMS_VGPU_LOG="info" if verbose else "warn")
+    if icd == NVIDIA_ICD:
+        # Keep compiled Vulkan/OpenGL shader binaries on disk across sessions (4 GiB cap)
+        # so heavy 3D titles avoid repeated shader-compile stutters after first load.
+        env.setdefault("__GL_SHADER_DISK_CACHE", "1")
+        env.setdefault("__GL_SHADER_DISK_CACHE_SIZE", "4294967296")
+        env.setdefault("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1")
     if icd == AMD_ICD:
         # Keep NVIDIA Optimus/Present implicit layers from waking the dGPU out of D3cold.
         env["DISABLE_LAYER_NV_OPTIMUS_1"] = "1"
@@ -808,6 +814,9 @@ def run_desktop(args, monitor, lock, previous):
                 # when Wayland/Hyprland handles VRR/direct-scanout pacing.
                 env.setdefault("__GL_GSYNC_ALLOWED", "1")
                 env.setdefault("__GL_VRR_ALLOWED", "1")
+                env.setdefault("__GL_SHADER_DISK_CACHE", "1")
+                env.setdefault("__GL_SHADER_DISK_CACHE_SIZE", "4294967296")
+                env.setdefault("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1")
                 if os.environ.get("WAYLAND_DISPLAY") and os.environ.get("TUX_VSYNC") != "1":
                     env.setdefault("__GL_SYNC_TO_VBLANK", "0")
                 if args.apps_only:

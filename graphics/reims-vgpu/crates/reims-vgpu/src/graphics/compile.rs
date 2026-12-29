@@ -172,8 +172,10 @@ use reims_vgpu_vulkan::exit_gate;
 use reims_vgpu_vulkan::rt_platform;
 use zerocopy::FromBytes;
 
-/// The most compile threads a device runs.
-const MAX_THREADS: usize = 4;
+/// The most compile threads a device runs (scaled to 75% of host threads so
+/// high-core CPUs compile burst shaders rapidly while leaving headroom for
+/// WindowServer, Vulkan submit, and audio).
+const MAX_THREADS: usize = 12;
 
 /// The target of each compile's line.
 const LOG_TARGET: &str = "reims_vgpu::graphics::compile";
@@ -515,7 +517,7 @@ impl CompilePool {
     /// are handed over. `now` reads the platform's monotonic clock.
     pub(crate) fn new(now: Now) -> CompilePool {
         let threads = std::thread::available_parallelism()
-            .map_or(2, |n| n.get())
+            .map_or(2, |n| (n.get() * 3) / 4)
             .clamp(2, MAX_THREADS);
         CompilePool::with_threads(threads, now)
     }

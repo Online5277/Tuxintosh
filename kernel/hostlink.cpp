@@ -555,7 +555,7 @@ void* serve_client(void* arg) {
         const size_t full_row_bytes = size_t{p.width} * 4;
         const size_t full_bytes = full_row_bytes * p.height;
         const bool try_fast =
-            head == 0 && shm_active && shm_base && fast_streak >= 2 && fast_frames < 31 &&
+            head == 0 && shm_active && shm_base && fast_streak >= 1 && fast_frames < 63 &&
             p.pixels && p.width && p.height &&
             p.width == delta.screenWidth() && p.height == delta.screenHeight() &&
             p.bytes_per_row >= full_row_bytes && full_bytes <= kPanelShmSlotBytes &&
@@ -582,7 +582,7 @@ void* serve_client(void* arg) {
               kPanelShm, kPanelShmFrame | (slot << 8), p.width, p.height,
               frame_seq, 0u, 0u, (p.width & 0xffffu) | (p.height << 16)};
           ok = write_all(fd, update, sizeof update);
-          if (++fast_frames == 31) delta.seedSnapshot(p.width, p.height, dst);
+          if (++fast_frames == 63) delta.seedSnapshot(p.width, p.height, dst);
           if (ok) {
             clock_gettime(CLOCK_MONOTONIC, &ts2);
             const uint64_t now_ns = uint64_t(ts2.tv_sec) * 1000000000ull + ts2.tv_nsec;

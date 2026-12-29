@@ -8,8 +8,16 @@
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
 #include <QtMath>
+#include <algorithm>
 #include <cstring>
 #include "PanelView.h"
+
+#ifndef GL_MAP_PERSISTENT_BIT
+#define GL_MAP_PERSISTENT_BIT 0x0040
+#endif
+#ifndef GL_MAP_COHERENT_BIT
+#define GL_MAP_COHERENT_BIT 0x0080
+#endif
 
 namespace {
 constexpr auto vertex = R"(#version 330 core
@@ -78,12 +86,74 @@ GpuPanel::~GpuPanel() {
   releaseGL();
 }
 
+void GpuPanel::releasePersistentPbos() {
+  for (int i = 0; i < kPboSlots; ++i) {
+    if (pboFence_[i]) {
+      glClientWaitSync(pboFence_[i], GL_SYNC_FLUSH_COMMANDS_BIT, 50000000ULL);
+      glDeleteSync(pboFence_[i]);
+      pboFence_[i] = nullptr;
+    }
+    if (pbo_[i] && pboMap_[i]) {
+      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo_[i]);
+      glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+      pboMap_[i] = nullptr;
+    }
+  }
+  glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+  if (pbo_[0] || pbo_[1] || pbo_[2]) {
+    glDeleteBuffers(kPboSlots, pbo_);
+    pbo_[0] = pbo_[1] = pbo_[2] = 0;
+  }
+  pboCap_ = 0;
+  persistentPbo_ = false;
+}
+
+bool GpuPanel::ensurePersistentPbos(size_t minBytes) {
+  const size_t canvasBytes = allocated_.isValid()
+                                 ? size_t(allocated_.width()) * size_t(allocated_.height()) * 4
+                                 : 0;
+  const size_t wanted = std::max(minBytes, canvasBytes);
+  if (persistentPbo_ && pboCap_ >= wanted) return true;
+  if (!glBufferStorage_ || wanted == 0) return false;
+
+  releasePersistentPbos();
+  glGenBuffers(kPboSlots, pbo_);
+  while (glGetError() != GL_NO_ERROR) {}
+
+  constexpr GLbitfield kFlags =
+      GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+  bool ok = true;
+  for (int i = 0; i < kPboSlots; ++i) {
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo_[i]);
+    glBufferStorage_(GL_PIXEL_UNPACK_BUFFER, static_cast<GLsizeiptr>(wanted), nullptr, kFlags);
+    void* ptr = glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, static_cast<GLsizeiptr>(wanted), kFlags);
+    if (!ptr || glGetError() != GL_NO_ERROR) {
+      ok = false;
+      break;
+    }
+    pboMap_[i] = static_cast<uchar*>(ptr);
+  }
+  glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+  if (!ok) {
+    releasePersistentPbos();
+    glGenBuffers(kPboSlots, pbo_);
+    glBufferStorage_ = nullptr;
+    return false;
+  }
+  pboCap_ = wanted;
+  pboIndex_ = 0;
+  persistentPbo_ = true;
+  qInfo() << "Apfelkern persistent-coherent triple PBO ready"
+          << (wanted / 1024) << "KiB x" << kPboSlots;
+  return true;
+}
+
 void GpuPanel::releaseGL() {
   clearPendingShm();
   if (!context()) return;
   makeCurrent();
-  if (pbo_[0] || pbo_[1]) glDeleteBuffers(2, pbo_);
-  pbo_[0] = pbo_[1] = 0;
+  releasePersistentPbos();
+  glBufferStorage_ = nullptr;
   if (texture_) glDeleteTextures(1, &texture_);
   texture_ = 0;
   allocated_ = {};
@@ -98,23 +168,45 @@ void GpuPanel::uploadPacked(const QRect& area, const uchar* data, GLenum glForma
   const size_t bytes = size_t(area.width()) * size_t(area.height()) * 4;
   glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
   glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-  if (usePbo_ && bytes >= kPboThresholdBytes && pbo_[0] && pbo_[1]) {
-    const GLuint pbo = pbo_[pboIndex_];
-    pboIndex_ ^= 1;
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
-    glBufferData(GL_PIXEL_UNPACK_BUFFER, static_cast<GLsizeiptr>(bytes), nullptr, GL_STREAM_DRAW);
-    void* mapped = glMapBufferRange(
-        GL_PIXEL_UNPACK_BUFFER, 0, static_cast<GLsizeiptr>(bytes),
-        GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
-    if (mapped) {
-      std::memcpy(mapped, data, bytes);
-      glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+  if (usePbo_ && bytes >= kPboThresholdBytes) {
+    if (glBufferStorage_ && ensurePersistentPbos(bytes)) {
+      const int slot = pboIndex_;
+      pboIndex_ = (pboIndex_ + 1) % kPboSlots;
+      if (pboFence_[slot]) {
+        // Non-blocking poll first; with 3 slots the GPU upload from 3 frames ago is almost always complete.
+        const GLenum status = glClientWaitSync(pboFence_[slot], 0, 0);
+        if (status == GL_TIMEOUT_EXPIRED) {
+          glClientWaitSync(pboFence_[slot], GL_SYNC_FLUSH_COMMANDS_BIT, 50000000ULL);
+        }
+        glDeleteSync(pboFence_[slot]);
+        pboFence_[slot] = nullptr;
+      }
+      std::memcpy(pboMap_[slot], data, bytes);
+      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo_[slot]);
       glTexSubImage2D(GL_TEXTURE_2D, 0, area.x(), area.y(), area.width(), area.height(),
                       glFormat, glType, nullptr);
+      pboFence_[slot] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
       glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
       return;
     }
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    if (pbo_[0] && pbo_[1]) {
+      const GLuint pbo = pbo_[pboIndex_];
+      pboIndex_ = (pboIndex_ + 1) % kPboSlots;
+      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+      glBufferData(GL_PIXEL_UNPACK_BUFFER, static_cast<GLsizeiptr>(bytes), nullptr, GL_STREAM_DRAW);
+      void* mapped = glMapBufferRange(
+          GL_PIXEL_UNPACK_BUFFER, 0, static_cast<GLsizeiptr>(bytes),
+          GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+      if (mapped) {
+        std::memcpy(mapped, data, bytes);
+        glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, area.x(), area.y(), area.width(), area.height(),
+                        glFormat, glType, nullptr);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        return;
+      }
+      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    }
   }
   glTexSubImage2D(GL_TEXTURE_2D, 0, area.x(), area.y(), area.width(), area.height(),
                   glFormat, glType, data);
@@ -133,7 +225,22 @@ void GpuPanel::drainPendingShmCurrent() {
   timer.start();
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, texture_);
-  for (const auto& entry : std::as_const(pendingShm_)) {
+  const int count = pendingShm_.size();
+  for (int i = 0; i < count; ++i) {
+    const auto& entry = pendingShm_[i];
+    bool superseded = false;
+    for (int j = i + 1; j < count; ++j) {
+      const auto& later = pendingShm_[j];
+      if (later.area == QRect(QPoint(), later.canvas) ||
+          (later.canvas == entry.canvas && later.area.contains(entry.area))) {
+        superseded = true;
+        break;
+      }
+    }
+    if (superseded) {
+      if (entry.consumedSeq) __atomic_store_n(entry.consumedSeq, entry.seq, __ATOMIC_RELEASE);
+      continue;
+    }
     if (allocated_ != entry.canvas) {
       glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
       glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
@@ -205,7 +312,15 @@ void GpuPanel::initializeGL() {
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-  if (usePbo_) glGenBuffers(2, pbo_);
+  if (usePbo_) {
+    glGenBuffers(kPboSlots, pbo_);
+    const bool hasStorage = (context()->format().version() >= qMakePair(4, 4)) ||
+                            context()->hasExtension("GL_ARB_buffer_storage");
+    if (hasStorage) {
+      glBufferStorage_ =
+          reinterpret_cast<PfnBufferStorage>(context()->getProcAddress("glBufferStorage"));
+    }
+  }
   // The sampler's default texture unit is zero.
   redraw_ = true;
   ready_ = true;
