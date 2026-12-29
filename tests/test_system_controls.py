@@ -173,12 +173,12 @@ class TestSessionHotkeys(unittest.TestCase):
             "XF86TouchpadToggle",
             "XF86KbdBrightnessUp",
             "XF86KbdBrightnessDown",
-            "XF86Launch1",
             "XF86Launch3",
             "XF86Launch4",
             "XF86Fn_F5",
         ):
             self.assertIn(sym, lua)
+        self.assertNotIn("XF86Launch1", lua)
 
     def test_session_module_exposes_hotkey_handlers(self):
         mod = runpy.run_path(str(ROOT / "session/session.py"))

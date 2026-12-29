@@ -36,7 +36,7 @@ This document summarizes the performance, graphics, hardware-control, and Linux-
   - **Volume + / − / Mute / Mic Mute** (`XF86AudioRaiseVolume`, `XF86AudioLowerVolume`, `XF86AudioMute`, `XF86AudioMicMute`) via PipeWire `wpctl`, plus USB HID Consumer Control (`0x0c`) forwarding for Play/Pause/Next/Prev in macOS apps.
   - **Display Brightness − / +** (`Fn+F7` / `Fn+F8`) via `systemd-logind` with automatic `hyprsunset` GPU LUT fallback.
   - **Touchpad Toggle** (`Fn+F10` — handles `XF86TouchpadToggle`, `CTRL+SUPER+XF86TouchpadToggle`, `CTRL+SUPER+F24`, and `code:538`, toggling both `-touchpad` and sibling `-mouse` I2C nodes).
-  - **Keyboard Backlight (`Fn+F2`/`F3`), Aura RGB (`Fn+F4`), Performance Profile (`Fn+F5`), Display Switch (`Fn+F9`), and ROG Control Center key.**
+  - **Keyboard Backlight (`Fn+F2`/`F3`), Aura RGB (`Fn+F4` / `XF86Launch4`), Performance Profile (`Fn+F5` / `XF86Fn_F5`), Display Switch (`Fn+F9`), and Armoury Crate / ROG key (`XF86Launch3`).**
 
 ### 5. Linux App Bridge, USB Volumes, DMG Opener & Reliability
 - **Linux App Portal & Electron Fixes (`desktop/portal/`, `desktop/linux-apps`):** Advertises `wl_seat` v5 (fixes Chromium/Electron/Antigravity/Brave mouse-wheel scrolling) and `wl_data_device_manager` v3 (fixes Kitty 0.51+), off-main-thread Metal rendering, seamless bidirectional clipboard, ghost-popup cleanup on close, MRU focus handoff on app exit, and re-acquiring input capture on mouse click in `PanelView`.
