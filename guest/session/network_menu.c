@@ -12,6 +12,16 @@ extern int strcmp(const char*, const char*);
 extern int memcmp(const void*, const void*, unsigned long);
 extern int getppid(void);
 extern void _exit(int);
+extern void CFRelease(const void*);
+extern int open(const char*, int, ...);
+
+static int g_menu_log_fd = 2;
+
+static void open_menu_log(void) {
+  // O_WRONLY (1) | O_APPEND (0x8) | O_CREAT (0x200) | O_CLOEXEC (0x1000000) on Darwin
+  int fd = open("/private/var/log/apfelkern-session.log", 1 | 0x8 | 0x200 | 0x1000000, 0644);
+  if (fd >= 0) g_menu_log_fd = fd;
+}
 
 static id (*get_class)(const char*);
 static id (*sel)(const char*);
@@ -20,12 +30,111 @@ static void* (*pool_push)(void);
 static void (*pool_pop)(void*);
 static id button, wireless, bluetooth, route;
 static int owner;
+static double (*cf_now)(void);
+static void* (*cf_loop)(void);
+static void* (*cf_timer_create)(void*, double, double, unsigned long, long, void (*)(void*, void*), void*);
+static void (*cf_add_timer)(void*, void*, void*);
+static void* cf_common_modes;
 
 static id send(id to, const char* name) {
   return ((id (*)(id, id))message)(to, sel(name));
 }
 static id str(const char* text) {
   return ((id (*)(id, id, const char*))message)(get_class("NSString"), sel("stringWithUTF8String:"), text);
+}
+
+static void activate_finder_appkit(void) {
+  id cls = get_class("NSRunningApplication");
+  if (!cls) return;
+  id list = ((id (*)(id, id, id))message)(cls, sel("runningApplicationsWithBundleIdentifier:"),
+                                          str("com.apple.finder"));
+  if (!list) return;
+  unsigned long count = ((unsigned long (*)(id, id))message)(list, sel("count"));
+  if (!count) return;
+  id finder = ((id (*)(id, id, unsigned long))message)(list, sel("objectAtIndex:"), 0);
+  if (!finder) return;
+  // NSApplicationActivateAllWindows (1) | NSApplicationActivateIgnoringOtherApps (2)
+  ((signed char (*)(id, id, unsigned long))message)(finder, sel("activateWithOptions:"), 3ul);
+}
+
+static void delayed_focus_check(void* timer, void* context) {
+  (void)timer;
+  (void)context;
+  if (getppid() != owner) _exit(0);
+  ensure_front_application(0, owner);
+}
+
+static void skylight_focus_notify(unsigned int type, void* data, unsigned int data_len, void* user_data) {
+  (void)type;
+  (void)data;
+  (void)data_len;
+  (void)user_data;
+  if (getppid() != owner) _exit(0);
+  ensure_front_application(0, owner);
+}
+
+static void register_skylight_observers(void) {
+  void* sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight", 1);
+  if (!sl) return;
+  int (*main_cid)(void) = dlsym(sl, "SLSMainConnectionID");
+  int (*reg_conn)(int, void (*)(unsigned int, void*, unsigned int, void*), unsigned int, void*) =
+      dlsym(sl, "SLSRegisterConnectionNotifyProc");
+  int (*reg)(void (*)(unsigned int, void*, unsigned int, void*), unsigned int, void*) =
+      dlsym(sl, "SLSRegisterNotifyProc");
+  // 1500 = app exited / process died, 1501 = app terminated, 1508 = front app changed
+  static const unsigned int events[] = {1500u, 1501u, 1508u};
+  int cid = main_cid ? main_cid() : 0;
+  for (unsigned i = 0; i < sizeof events / sizeof events[0]; ++i) {
+    int err = -1;
+    if (reg_conn && cid) err = reg_conn(cid, skylight_focus_notify, events[i], 0);
+    if (err && reg) err = reg(skylight_focus_notify, events[i], 0);
+    dprintf(g_menu_log_fd, "apfelkern-session: network-menu SkyLight notify %u -> %d\n", events[i], err);
+  }
+}
+
+static void register_focus_observers(void) {
+  register_skylight_observers();
+  id ws_cls = get_class("NSWorkspace");
+  if (!ws_cls) return;
+  id ws = send(ws_cls, "sharedWorkspace");
+  if (!ws) return;
+  id nc = send(ws, "notificationCenter");
+  if (!nc) return;
+  // Global block (captures no local variables) so only __NSConcreteGlobalBlock is needed.
+  void (^on_event)(id) = ^(id note) {
+    (void)note;
+    if (getppid() != owner) _exit(0);
+    void* pool = pool_push();
+    // Check frontmost app via NSWorkspace (LaunchServices) and activate Finder
+    // directly through AppKit when no regular foreground app owns the menu bar.
+    id wcls = get_class("NSWorkspace");
+    id w = wcls ? send(wcls, "sharedWorkspace") : 0;
+    id front = w ? send(w, "frontmostApplication") : 0;
+    long policy = front ? ((long (*)(id, id))message)(front, sel("activationPolicy")) : -1;
+    int fpid = front ? ((int (*)(id, id))message)(front, sel("processIdentifier")) : 0;
+    if (!front || policy != 0 || fpid == owner) {
+      dprintf(g_menu_log_fd, "apfelkern-session: network-menu workspace recovery (front=%p policy=%ld fpid=%d)\n",
+              front, policy, fpid);
+      ensure_front_application(0, owner);
+    }
+    if (cf_now && cf_loop && cf_timer_create && cf_add_timer && cf_common_modes) {
+      void* followup = cf_timer_create(0, cf_now() + 0.025, 0.0, 0, 0, delayed_focus_check, 0);
+      if (followup) {
+        cf_add_timer(cf_loop(), followup, cf_common_modes);
+        CFRelease(followup);
+      }
+    }
+    pool_pop(pool);
+  };
+  static const char* const names[] = {
+    "NSWorkspaceDidTerminateApplicationNotification",
+    "NSWorkspaceDidDeactivateApplicationNotification",
+    "NSWorkspaceDidHideApplicationNotification",
+  };
+  for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
+    ((id (*)(id, id, id, id, id, void (^)(id)))message)(
+        nc, sel("addObserverForName:object:queue:usingBlock:"), str(names[i]), 0, 0, on_event);
+  }
 }
 static void set(id to, const char* name, id value) {
   ((void (*)(id, id, id))message)(to, sel(name), value);
@@ -101,6 +210,22 @@ static void update(void* timer, void* context) {
 
 int network_menu(void) {
   owner = getppid();
+  open_menu_log();
+  session_set_log_fd(g_menu_log_fd);
+  // The shared loginwindow binary embeds LSBackgroundOnly=true so loginwindow
+  // itself never steals frontmost focus on app exit. Promote ONLY this
+  // --network-menu child to UIElement (kProcessTransformToUIElementApplication = 4)
+  // before initializing AppKit/NSStatusBar.
+  void* hi = dlopen("/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/"
+                    "Versions/A/HIServices", 1);
+  if (hi) {
+    int (*transform)(const unsigned int psn[2], unsigned int state) = dlsym(hi, "TransformProcessType");
+    if (transform) {
+      const unsigned int cur[2] = {0, 2};  // kCurrentProcess
+      int terr = transform(cur, 4u);
+      dprintf(g_menu_log_fd, "apfelkern-session: network-menu TransformProcessType(UIElement) -> %d\n", terr);
+    }
+  }
   void* objc = dlopen("/usr/lib/libobjc.A.dylib", 1);
   void* appkit = dlopen("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", 1);
   void* cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", 1);
@@ -118,15 +243,22 @@ int network_menu(void) {
   void** modes = dlsym(cf, "kCFRunLoopCommonModes");
   if (!get_class || !sel || !message || !pool_push || !pool_pop || !now || !loop || !create || !add || !modes)
     return 1;
+  cf_now = now;
+  cf_loop = loop;
+  cf_timer_create = create;
+  cf_add_timer = add;
+  cf_common_modes = *modes;
   void* pool = pool_push();
   id app = send(get_class("NSApplication"), "sharedApplication");
+  if (!app) return 1;
   // NSApplicationActivationPolicyAccessory: no Dock tile and no normal window.
   ((signed char (*)(id, id, long))message)(app, sel("setActivationPolicy:"), 1);
+  register_focus_observers();
   id bar = send(get_class("NSStatusBar"), "systemStatusBar");
-  id status = ((id (*)(id, id, double))message)(bar, sel("statusItemWithLength:"), -1.0);
-  button = send(status, "button");
+  id status = bar ? ((id (*)(id, id, double))message)(bar, sel("statusItemWithLength:"), -1.0) : 0;
+  button = status ? send(status, "button") : 0;
   id menu = send(get_class("NSMenu"), "new");
-  if (!app || !button || !menu) return 1;
+  if (!status || !button || !menu) return 1;
   // NSImageLeft. The textual Bluetooth count remains visible next to the symbol.
   ((void (*)(id, id, unsigned long))message)(button, sel("setImagePosition:"), 2);
   disable(menu, "setAutoenablesItems:");
@@ -140,6 +272,11 @@ int network_menu(void) {
   void* timer = create(0, now() + 2, 2, 0, 0, update, 0);
   if (!timer) return 1;
   add(loop(), timer, *modes);
+  // Register Finder in LaunchServices' foreground MRU stack once Aqua & Finder are up,
+  // and pre-warm this process's cached Finder PSN so SkyLight death callbacks are < 0.2 ms.
+  prewarm_finder_cache();
+  activate_finder_appkit();
+  dprintf(g_menu_log_fd, "apfelkern-session: network-menu ready and activated Finder via AppKit\n");
   dprintf(2, "apfelkern-session: network: Linux connections menu ready\n");
   ((void (*)(id, id))message)(app, sel("run"));
   pool_pop(pool);

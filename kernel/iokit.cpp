@@ -1324,6 +1324,7 @@ void ool_reply(ReplySpec& out, const std::vector<uint8_t>& bytes) {
 struct FrontBuffer {
   std::mutex lock;  // its fields
   uint32_t id = 0;
+  bool pre_read = false;  // Intel display pipe already ran iosurface::cpu_reads()
   hostlink::Picture picture{};
 };
 FrontBuffer g_fronts[2];
@@ -1337,16 +1338,20 @@ thread_local uint32_t t_front_read = 0;
 bool front_lock(hostlink::Picture* out, unsigned head) {
   auto& front = g_fronts[head];
   uint32_t id;
+  bool pre_read = false;
   {
     std::lock_guard<std::mutex> hold(front.lock);
     id = front.id;
+    pre_read = front.pre_read;
     iosurface::Props lay;
     void* base = nullptr;
     if (!id || !iosurface::hold(id, &lay, &base)) return false;
     *out = front.picture;
   }
-  // Apfelkern: the panel skips this frame on failure and will not unlock it.
-  if (!iosurface::cpu_reads(id)) {
+  // Apfelkern: intel_pipe::refresh() already synchronised and downloaded the
+  // scanout surface before calling present(). Skip the redundant gpu-host
+  // round-trip (which could also stall behind the next frame's GPU writes).
+  if (!pre_read && !iosurface::cpu_reads(id)) {
     iosurface::unhold(id);
     return false;
   }
@@ -1369,7 +1374,8 @@ std::atomic<bool> g_intel_scanout[2]{};
 // reads the surface no more. `since_ns` (with by_host): when the compositor gave the swap, which
 // the host times its part of the frame from (kernel/gpu_link.h's kPresent).
 void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* copied = nullptr,
-             uint64_t since_ns = 0, uint32_t* deferred_front = nullptr, unsigned head = 0) {
+             uint64_t since_ns = 0, uint32_t* deferred_front = nullptr, unsigned head = 0,
+             bool pre_read = false) {
   auto& front = g_fronts[head];
   if (copied) *copied = false;
   if (surface_id != front.id) {
@@ -1404,12 +1410,16 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       std::lock_guard<std::mutex> hold(front.lock);
       old = front.id;
       front.id = surface_id;
+      front.pre_read = pre_read;
       front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
     }
     // Apfelkern: Intel presents under the pipe mutex. The final release can
     // wait on the GPU. Transfer the old front-buffer hold to the worker.
     if (deferred_front) *deferred_front = old;
     else if (old) iosurface::unhold(old);
+  } else {
+    std::lock_guard<std::mutex> hold(front.lock);
+    front.pre_read = pre_read;
   }
   hostlink::set_scanout(front_lock, front_unlock, head);
   if (gpu::glass()) g_intel_scanout[head].store(true);
@@ -1556,6 +1566,8 @@ uint64_t swap_event_name(uint32_t port) {
 }
 
 // Apfelkern: display-pipe transactions from Intel macOS.
+extern std::atomic<uint64_t> g_vbl_page[2];
+void intel_vbl(uint64_t page);
 #include "intel_display_pipe.h"
 
 void swap_end(Swap swap) {
@@ -2532,11 +2544,35 @@ void intel_vbl(uint64_t page) {
 
 void* fb_watch(void* opaque) {
   const unsigned head = static_cast<Framebuffer*>(opaque) == &g_framebuffers[1] ? 1u : 0u;
-  hostlink::PanelPacer pacer;
+  // Align wakeups directly to intel_vbl()'s commpage::absolute_time() grid
+  // (+50 us guard) so WindowServer's StdFBShmem_t vblCount advances strictly
+  // monotonically (+1) at exact panelRefreshHz() spacing with zero phase beat.
+  constexpr uint64_t second = 1000000000ull;
+  uint64_t next_abs_tick = 0;
+  int last_hz = 0;
   for (;;) {
-    pacer.wait(hostlink::panelRefreshHz());
-    intel_vbl(g_vbl_page[head].load());
-    if (!g_intel_scanout[head].load()) hostlink::changed(false, head);
+    const int hz = hostlink::panelRefreshHz();
+    const uint64_t now_abs = commpage::absolute_time();
+    const uint64_t cur_abs_tick = (now_abs / second) * static_cast<uint64_t>(hz) +
+                                  ((now_abs % second) * static_cast<uint64_t>(hz)) / second;
+    if (hz != last_hz || next_abs_tick <= cur_abs_tick || next_abs_tick > cur_abs_tick + 2) {
+      last_hz = hz;
+      next_abs_tick = cur_abs_tick + 1;
+    }
+    const uint64_t sec = next_abs_tick / static_cast<uint64_t>(hz);
+    const uint64_t sub = next_abs_tick % static_cast<uint64_t>(hz);
+    const uint64_t due_abs = sec * second + (sub * second + static_cast<uint64_t>(hz) - 1) / static_cast<uint64_t>(hz) + 50000ull;
+    if (due_abs > now_abs) {
+      timespec mono{};
+      clock_gettime(CLOCK_MONOTONIC, &mono);
+      const uint64_t target_mono = static_cast<uint64_t>(mono.tv_sec) * second +
+                                   static_cast<uint64_t>(mono.tv_nsec) + (due_abs - now_abs);
+      timespec due_ts{static_cast<time_t>(target_mono / second), static_cast<long>(target_mono % second)};
+      while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &due_ts, nullptr) == EINTR) {}
+    }
+    ++next_abs_tick;
+    intel_vbl(g_vbl_page[head].load(std::memory_order_relaxed));
+    if (!g_intel_scanout[head].load(std::memory_order_relaxed)) hostlink::changed(false, head);
   }
   return nullptr;
 }

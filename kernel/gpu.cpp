@@ -96,8 +96,8 @@ constexpr uint32_t kRecordMagic = 0x56444749;
 bool g_present = false;
 bool g_glass = false;  // Apfelkern: requested Intel display pipe.
 // The programs that find no accelerator (--gpu-not), set before the first fork.
-constexpr int kMaxKept = 16;
-char g_kept[kMaxKept][64];
+constexpr int kMaxKept = 32;
+char g_kept[kMaxKept][128];
 int g_nkept = 0;
 Record g_record;
 std::vector<uint8_t> g_info;  // the device info, then the video caps
@@ -625,7 +625,16 @@ bool kept_from(const char* program) {
 
 bool kept_from_here() {
   const char* base = strrchr(g_exe_path, '/');
-  return kept_from(base ? base + 1 : g_exe_path);
+  const char* name = base ? base + 1 : g_exe_path;
+  for (int i = 0; i < g_nkept; ++i) {
+    const size_t len = strlen(g_kept[i]);
+    if (len > 1 && g_kept[i][0] == '/' && g_kept[i][len - 1] == '/') {
+      if (strncmp(g_exe_path, g_kept[i], len) == 0) return true;
+    } else if (strcmp(g_kept[i], name) == 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 int32_t open(uint32_t type) {

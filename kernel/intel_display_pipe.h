@@ -37,14 +37,17 @@ struct Pipe {
   Transaction pending[2];
   unsigned count = 0;
   bool presenting = false;
+  uint32_t last_surface = 0;
   unsigned logged = 0;
 };
 
 std::mutex mutex;
-std::condition_variable work, progress;
+std::condition_variable work, vbl_work, progress;
 Pipe pipes[16];
 uint64_t generation = 0;
 bool running = false;
+std::atomic<uint64_t> g_last_vbl_fire_ns{0};
+std::atomic<uint64_t> g_vbl_count{0};
 
 Pipe* find(uint64_t key) {
   for (auto& p : pipes)
@@ -56,6 +59,7 @@ void after_fork() {
   // The parent owns all queued references and its host thread.
   new (&mutex) std::mutex();
   new (&work) std::condition_variable();
+  new (&vbl_work) std::condition_variable();
   new (&progress) std::condition_variable();
   // Apfelkern: most processes never open a display pipe. Leave their
   // demand-zero pages untouched. Compare the entire record since a child
@@ -121,75 +125,128 @@ void complete(Pipe& p, const Transaction& t, uint64_t time) {
   progress.notify_all();
 }
 
-bool pending() {
+bool has_waiting() {
   for (const auto& p : pipes)
-    if (p.waiting || p.count) return true;
+    if (p.waiting) return true;
   return false;
 }
 
-bool can_present_early() {
-  if (!hostlink::g_unpaced) return false;
+bool has_transactions() {
   for (const auto& p : pipes)
     if (p.count) return true;
   return false;
 }
 
-// Sleep while there is no work. Schedule against the guest's absolute time,
-// in nanoseconds on x86-64, so one-shot VBL requests share the same phase.
-void* refresh(void*) {
+// Dedicated hardware VBlank clock thread: delivers VBL callbacks at exact
+// panelRefreshHz() cadence without ever blocking on GPU/PCIe surface readbacks.
+void* vbl_refresh(void*) {
   std::unique_lock<std::mutex> guard(mutex);
   hostlink::PanelVBlank vbl;
+  uint64_t last_fired_due = 0;
   for (;;) {
-    if (vbl.due && !pending()) vbl = {};  // Last requesting pipe closed during readback.
-    work.wait(guard, pending);
-    const uint64_t now = commpage::absolute_time();
-    bool requested = false;
-    for (const auto& p : pipes) requested = requested || p.waiting;
-    vbl.schedule(now, hostlink::panelRefreshHz(), hostlink::g_unpaced, requested);
-    bool early = false;
-    if (vbl.due > now) {
-      const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(vbl.due - now);
-      early = work.wait_until(guard, deadline, can_present_early);
-    }
-    if (vbl.due && (!early || commpage::absolute_time() >= vbl.due)) {
-      for (auto& p : pipes) {
-        for (unsigned i = 0; i < p.waiting; ++i) {
-          const Registration& r = p.vbl[i];
-          const uint64_t args[] = {r.callback, r.refcon, static_cast<uint32_t>(vbl.due), vbl.due >> 32,
-                                   static_cast<uint32_t>(vbl.next), vbl.next >> 32};
-          notify(r, args, 6);
-        }
-        p.waiting = 0;
-      }
+    if (vbl.due && !has_waiting()) vbl = {};
+    vbl_work.wait(guard, has_waiting);
+    uint64_t now = commpage::absolute_time();
+    const int hz = hostlink::panelRefreshHz();
+    vbl.schedule(now, hz, false, true);
+    if (vbl.due <= last_fired_due) {
       vbl = {};
+      vbl.schedule(last_fired_due + 1, hz, false, true);
     }
+    while (vbl.due > now) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(vbl.due - now);
+      vbl_work.wait_until(guard, deadline, [] { return !has_waiting(); });
+      if (!has_waiting()) {
+        vbl = {};
+        break;
+      }
+      now = commpage::absolute_time();
+    }
+    if (!has_waiting()) continue;
+    const uint64_t fire = now;
+    if (fire >= vbl.next) vbl.schedule(fire, hz, false, true);
+    const uint64_t due = vbl.due;
+    const uint64_t next = vbl.next;
+    last_fired_due = due;
+    g_last_vbl_fire_ns.store(fire, std::memory_order_relaxed);
+    g_vbl_count.fetch_add(1, std::memory_order_relaxed);
+    for (unsigned h = 0; h < intel_display::count(); ++h)
+      intel_vbl(g_vbl_page[h].load(std::memory_order_relaxed));
+    Registration batch[64];
+    unsigned nbatch = 0;
+    for (auto& p : pipes) {
+      for (unsigned i = 0; i < p.waiting && nbatch < 64; ++i)
+        batch[nbatch++] = p.vbl[i];
+      p.waiting = 0;
+    }
+    vbl = {};
+    guard.unlock();
+    for (unsigned i = 0; i < nbatch; ++i) {
+      const Registration& r = batch[i];
+      const uint64_t args[] = {r.callback, r.refcon, static_cast<uint32_t>(due), due >> 32,
+                               static_cast<uint64_t>(next) & 0xffffffffull, next >> 32};
+      notify(r, args, 6);
+    }
+    guard.lock();
+  }
+}
+
+// Dedicated pipelined scanout worker: downloads and flips committed GPU
+// surfaces immediately in parallel with WindowServer encoding the next frame.
+// WindowServer is already paced to the exact panelRefreshHz() grid by
+// fb_watch (StdFBShmem_t), so flipping immediately avoids ratchet drift and
+// delivers complete() with maximum headroom for the next 165 Hz frame.
+void* refresh(void*) {
+  static const bool early_complete_enabled = [] {
+    const char* env = getenv("TUX_PIPE_EARLY_COMPLETE");
+    return !env || strcmp(env, "0") != 0;
+  }();
+  std::unique_lock<std::mutex> guard(mutex);
+  for (;;) {
+    work.wait(guard, has_transactions);
     for (auto& p : pipes) {
       if (!p.count) continue;
       const Transaction t = p.pending[0];
       const uint64_t live = p.generation;
+      const uint64_t start_ns = commpage::absolute_time();
+      // Pipelined double/triple-buffered handoff: when WindowServer flips to a
+      // new IOSurface (t.surface != p.last_surface), the previous front buffer
+      // has already finished readback, so completing early lets WindowServer
+      // render frame N+1 into another surface in parallel with cpu_reads(N).
+      // p.count stays held until cpu_reads(N) finishes, so WindowServer cannot
+      // recycle t.surface before its download completes.
+      const bool early_done = early_complete_enabled && t.cookie != 0 && t.surface != 0 &&
+                              p.last_surface != 0 && t.surface != p.last_surface;
+      if (early_done) complete(p, t, start_ns);
       p.presenting = true;
       guard.unlock();
       // This can wait for the command queue. Do not hold the pipe mutex over
       // a GPU wait. The panel takes a separate reference when it reads a frame.
-      const uint64_t start_ns = frames_now_ns();
       // Apfelkern: retire a missed transaction as for a missing surface,
       // without switching the front buffer to unconfirmed pixels.
       const bool ready = t.surface && iosurface::cpu_reads(t.surface);
+      const uint64_t flip_ns = commpage::absolute_time();
       guard.lock();
       uint32_t old_front = 0;
       if (p.active && p.generation == live && ready) {
-        present(t.id, t.surface, false, nullptr, 0, &old_front, p.head);
-        if (log_on(Log::kFrames)) {
-          static uint64_t since = frames_now_ns(), frames = 0, cpu_ns = 0;
-          ++frames;
-          const uint64_t end = frames_now_ns();
-          if (end > start_ns) cpu_ns += end - start_ns;
-          if (end - since >= 1000000000ull) {
-            logf("Intel pipe: %llu frames in %llu us, %llu us average readback (last surface %u)",
-                 (unsigned long long)frames, (unsigned long long)((end - since) / 1000),
-                 (unsigned long long)(cpu_ns / frames / 1000), t.surface);
-            since = end; frames = 0; cpu_ns = 0;
-          }
+        present(t.id, t.surface, false, nullptr, 0, &old_front, p.head, /*pre_read=*/true);
+        static uint64_t since = flip_ns, frames = 0, read_ns = 0, read_max_ns = 0, early_cnt = 0, q2_cnt = 0;
+        static uint64_t vbl_base = g_vbl_count.load(std::memory_order_relaxed);
+        ++frames;
+        if (early_done) ++early_cnt;
+        if (p.count >= 2) ++q2_cnt;
+        const uint64_t dur = flip_ns > start_ns ? (flip_ns - start_ns) : 0;
+        read_ns += dur;
+        if (dur > read_max_ns) read_max_ns = dur;
+        if (flip_ns - since >= 1000000000ull) {
+          const uint64_t vbls = g_vbl_count.load(std::memory_order_relaxed) - vbl_base;
+          logf("Intel pipe: %llu frames (%llu ms) vbl=%llu early=%llu q2=%llu readback_avg_us=%llu readback_max_us=%llu (surf %u)",
+               (unsigned long long)frames, (unsigned long long)((flip_ns - since) / 1000000),
+               (unsigned long long)vbls, (unsigned long long)early_cnt, (unsigned long long)q2_cnt,
+               (unsigned long long)(read_ns / frames / 1000),
+               (unsigned long long)(read_max_ns / 1000), t.surface);
+          since = flip_ns; frames = read_ns = read_max_ns = early_cnt = q2_cnt = 0;
+          vbl_base = g_vbl_count.load(std::memory_order_relaxed);
         }
       }
       guard.unlock();
@@ -198,8 +255,10 @@ void* refresh(void*) {
       guard.lock();
       if (!p.active || p.generation != live) continue;
       p.presenting = false;
+      if (ready && t.surface) p.last_surface = t.surface;
       const uint64_t shown = commpage::absolute_time();
-      complete(p, t, shown);
+      if (!early_done) complete(p, t, shown);
+      else progress.notify_all();
       if (--p.count) {
         p.pending[0] = p.pending[1];
         if (!p.pending[0].surface) {
@@ -213,9 +272,14 @@ void* refresh(void*) {
 
 bool start() {
   if (running) return true;
-  pthread_t thread;
-  if (create_host_thread(&thread, nullptr, refresh, nullptr) != 0) return false;
-  pthread_detach(thread);
+  pthread_t present_thread, vbl_thread;
+  if (create_host_thread(&present_thread, nullptr, refresh, nullptr) != 0) return false;
+  if (create_host_thread(&vbl_thread, nullptr, vbl_refresh, nullptr) != 0) {
+    pthread_detach(present_thread);
+    return false;
+  }
+  pthread_detach(present_thread);
+  pthread_detach(vbl_thread);
   running = true;
   return true;
 }
@@ -280,7 +344,7 @@ int32_t method(uint64_t key, uint32_t selector, const std::vector<uint64_t>& in,
       } else {
         if (p->waiting == 4 || !start()) return kIOReturnNoResources;
         p->vbl[p->waiting++] = r;
-        work.notify_one();
+        vbl_work.notify_one();
       }
       return 0;
     }

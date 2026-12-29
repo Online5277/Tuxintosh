@@ -894,6 +894,8 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.appleseed.seedusaged.postinstall":            true,
 	"com.apple.StatusKitAgent":                              true,
 	"com.apple.PowerUIAgent":                                true,
+	"com.apple.btsa":                                        true,
+	"com.apple.bluetoothUIServer":                           true,
 }
 
 func macJobProgram(job map[string]any) string {

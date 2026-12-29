@@ -40,6 +40,15 @@ constexpr uint64_t address_features(uint64_t offered, bool enable) {
                                                      : RGFX_FEATURE_MANAGED_AT_OFFSET);
 }""",
     (396, 416): "class Host {\n public:\n  bool start(uint64_t surface_ram_bytes) {",
+    (431, 436): """      } else {
+#ifdef MADV_HUGEPAGE
+        madvise(at, surface_ram_bytes, MADV_HUGEPAGE);
+#endif
+        ram_size_ = surface_ram_bytes;
+        ram_range.physical_address = kSurfaceRamBase;
+        ram_range.physical_length = surface_ram_bytes;
+        ram_range.host_address = at;
+      }""",
     (445, 454): "    config.guest_arch = RVG_GUEST_ARCH_X86_64;",
     (455, 455): """    const RvgMemoryRangeFile surface_file{ram_fd_, 0, 0};
     if (ram_size_) {
@@ -194,20 +203,123 @@ constexpr uint64_t address_features(uint64_t offered, bool enable) {
           }
         }""",
     (2300, 2300): "          uint64_t at = 0;",
+    # Apfelkern: advance q.completed and wake queue_waiters_ on guest SurfaceRetire
+    # so Wake::Unarmed / Wake::ReArmed completions never stall surface_lock().
+    (2401, 2408): """      case kRgfxAccelMethodSurfaceRetire: {
+        if (n_in != 2) return kIOReturnBadArgument;
+        {
+          std::lock_guard<std::mutex> hold(surface_lock_);
+          surface_writes_.retire(in[0], in[1]);
+          // Keep current lifetime/disconnect progress wakes separate from writer targeting.
+          if (surface_retire_waiters_) surface_changed_.notify_all();
+        }
+        {
+          std::lock_guard<std::mutex> queues(lock_);
+          const uint64_t context = in[0] >> RGFX_CONTEXT_OBJ_ID_SHIFT;
+          for (auto& [id, cl] : clients_) {
+            if (cl->context != context) continue;
+            for (Queue& q : cl->queues) {
+              if (q.create.obj_id != in[0]) continue;
+              if (in[1] > q.completed) {
+                q.completed = in[1];
+                queue_waiters_.completed(q.create.obj_id, q.completed);
+              }
+              break;
+            }
+            break;
+          }
+        }
+        return kIOReturnSuccess;
+      }""",
+    # Apfelkern: poll the live completion ring in still_runs() so completions
+    # that did not raise an IRQ (Wake::Unarmed / Wake::ReArmed) are observed immediately.
+    (3026, 3035): """  bool still_runs(uint64_t queue, uint64_t seqno) {
+    // QueueCreate admits only IDs in the owning context's range.
+    const uint64_t context = queue >> RGFX_CONTEXT_OBJ_ID_SHIFT;
+    for (auto& [id, c] : clients_) {
+      if (c->context != context) continue;
+      for (Queue& q : c->queues) {
+        if (q.create.obj_id != queue) continue;
+        if (q.completed < seqno) {
+          volatile uint8_t* complete = region_ + q.create.complete_offset;
+          const uint64_t producer = load64(complete + kProducer);
+          if (producer != q.last_producer) {
+            std::vector<std::string> deferred;
+            const bool moved = note_completed(*c, q, complete, producer, &deferred);
+            q.last_producer = producer;
+            if (moved) queue_waiters_.completed(q.create.obj_id, q.completed);
+            if (producer != load64(complete + kConsumer)) {
+              c->wakes++;
+              c->wakes_changed.notify_all();
+            }
+          }
+        }
+        return q.completed < seqno;
+      }
+    }
+    return false;
+  }""",
     (3252, 3257): "    post(bytes_of(release), RGFX_EVT_COMPLETE, &reply);",
-    (3332, 3332): "  int32_t surface_lock(int fd, uint32_t surface, bool read_only, bool scanout) {",
-    (3378, 3381): """          // Apfelkern: do not download or retire incomplete scanout writes.
+    (3332, 3333): """  int32_t surface_lock(int fd, uint32_t surface, bool read_only, bool scanout) {
+    const auto sl_t0 = scanout ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    std::unique_lock<std::mutex> hold(surface_lock_);""",
+    (3364, 3392): """    hold.unlock();
+    const auto sl_t1 = scanout ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    int32_t result = kIOReturnSuccess;
+    if (!writes.empty()) {
+      SurfaceWrites::Targets targets;
+      for (const auto& w : writes) targets.add(w);
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      constexpr auto kQueuePeerCheck = std::chrono::milliseconds(100);
+      auto next_qcheck = std::chrono::steady_clock::now() + kQueuePeerCheck;
+      std::unique_lock<std::mutex> queues(lock_);
+      while (result == kIOReturnSuccess) {
+        auto pending = targets.pending([&](uint64_t queue, uint64_t seq) { return still_runs(queue, seq); });
+        if (!pending) break;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+          // Apfelkern: do not download or retire incomplete scanout writes.
           if (scanout) result = kIOReturnTimeout;
           else if (++surface_waits_out_ <= 8)
             say("surface %u: a CPU lock goes on with a command buffer that writes it not complete after 5 s",
                 surface);
-          break;""",
-    (3399, 3400): """      // Apfelkern: preserve the dirty bit so the next frame retries the download.
+          break;
+        }
+        auto wait_cap = std::min(deadline, next_qcheck);
+        if (scanout) wait_cap = std::min(wait_cap, now + std::chrono::milliseconds(1));
+        queue_waiters_.wait_until(queues, pending->first, pending->second, wait_cap);
+        if (std::chrono::steady_clock::now() >= next_qcheck) {
+          queues.unlock();
+          const bool is_gone = peer_gone(fd);
+          queues.lock();
+          next_qcheck = std::chrono::steady_clock::now() + kQueuePeerCheck;
+          if (is_gone) result = kIOReturnAborted;
+        }
+      }
+    }
+    const auto sl_t2 = scanout ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};""",
+    (3399, 3401): """      // Apfelkern: preserve the dirty bit so the next frame retries the download.
       if (result == kIOReturnSuccess && status_of(reply) != RGFX_STATUS_OK) {
         if (scanout) result = kIOReturnInternalError;
         if (++surface_downloads_refused_ <= 8)
           say("surface %u: the device's copy was not written to its pages (status %u)", surface, status_of(reply));
-      }""",
+      }
+    }
+    if (scanout) {
+      const auto sl_t3 = std::chrono::steady_clock::now();
+      const auto total_us = std::chrono::duration_cast<std::chrono::microseconds>(sl_t3 - sl_t0).count();
+      if (total_us >= 25000) {
+        static std::atomic<uint32_t> slow_scanouts{0};
+        if (slow_scanouts.fetch_add(1, std::memory_order_relaxed) < 32) {
+          const auto sync_us = std::chrono::duration_cast<std::chrono::microseconds>(sl_t1 - sl_t0).count();
+          const auto wait_us = std::chrono::duration_cast<std::chrono::microseconds>(sl_t2 - sl_t1).count();
+          const auto dl_us = std::chrono::duration_cast<std::chrono::microseconds>(sl_t3 - sl_t2).count();
+          say("slow scanout surface %u: total %.2f ms (sync %.2f, wait %.2f, dl %.2f, writes %zu, res %#x)",
+              surface, total_us / 1e3, sync_us / 1e3, wait_us / 1e3, dl_us / 1e3,
+              writes.size(), static_cast<unsigned>(result));
+        }
+      }
+    }""",
     (3920, 3920): """  uint32_t surfaces_refused_ = 0, surface_waits_out_ = 0;
   std::atomic<uint32_t> surface_downloads_refused_{0};""",
     (3614, 3795): "", (3922, 3941): "", (3944, 3945): "",

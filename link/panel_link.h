@@ -16,12 +16,17 @@
 //     for a second independent display on the right. Power and timing are shared.
 //   'IDSR' sensor interval 0
 //   'IDRM' 1 features 0 (relative mouse version 1, feature bit 0 accepts host-tracked pixels)
+//   'IDSM' 1 slot-bytes path-len, then path-len ASCII bytes (offer of /dev/shm ring)
+//   'IDSM' (2 | (slot << 8)) screen-w screen-h, then frame-seq, x, y, (w | (h << 16))
+//     with packed BGRX pixels already written to slot of the shared-memory ring
 // Client to server, 20 bytes each:
 //   'IDTC' finger phase(0 down, 1 move, 2 up, 3 cancel) f32 x, f32 y (0..1, origin top left)
 //   'IDKY' HID usage page, usage, down, 0
 //   'IDCR' f32 vertical turn, f32 horizontal turn (zero for older clients), then zeros
 //   'IDPR' f32 x, f32 y (0..1, origin top left), buttons down (1 left, 2 right, 4 middle), 0
 //   'IDBX' 0 'IDRM' 0 0 (query mouse support on an IDBX server, old servers ignore it)
+//   'IDBX' 0 'IDSM' 0 0 (query shared-memory frame ring on a local IDBX server)
+//   'IDSM' 1 0 0 0 (client mapped the offered shared-memory ring; server may unlink path)
 //   'IDRM' f32 dx, f32 dy (positive right and down), buttons down, flags
 //     Flags 0 gives raw counts. Bit 0 marks host-tracked guest pixels and suppresses
 //     a second acceleration curve. Set it only if the server advertised support.
@@ -40,6 +45,7 @@ enum {
   kPanelBgrx = 0x58424449,    // 'IDBX'
   kPanelBgrx2 = 0x32524742,   // 'BGR2'
   kPanelFrame2 = 0x324D5246,  // 'FRM2'
+  kPanelShm = 0x4D534449,     // 'IDSM'
   kPanelPower = 0x57504449,   // 'IDPW'
   kPanelSensor = 0x52534449,  // 'IDSR'
   kPanelTouch = 0x43544449,   // 'IDTC'
@@ -51,6 +57,22 @@ enum {
 };
 
 enum { kPanelServerHeader = 16, kPanelClientMessage = 20, kPanelMotionMessage = 48 };
+enum {
+  kPanelShmVersion = 1,
+  kPanelShmSlots = 3,
+  kPanelShmHeaderBytes = 4096,
+  kPanelShmSlotBytes = 36 * 1024 * 1024,  // Up to 3840x2160 BGRX, demand-paged in /dev/shm.
+  kPanelShmOffer = 1,
+  kPanelShmFrame = 2,
+};
+typedef struct PanelShmHeader {
+  uint32_t magic;
+  uint32_t version;
+  uint32_t slot_count;
+  uint32_t slot_bytes;
+  uint32_t consumed_seq;
+  uint32_t slot_seq[kPanelShmSlots];
+} PanelShmHeader;
 // The same range as ikernel --refresh. Older RGBA clients keep their 30 fps limit.
 enum { kPanelMinHz = 10, kPanelDefaultHz = 60, kPanelMaxHz = 300, kPanelLegacyFps = 30 };
 enum { kTouchDown = 0, kTouchMove = 1, kTouchUp = 2, kTouchCancel = 3 };

@@ -12,6 +12,7 @@ class PanelLink : public QObject {
   Q_OBJECT
  public:
   explicit PanelLink(QObject* parent = nullptr);
+  ~PanelLink() override;
   // Connects to ikernel's panel port, and tries again until stop().
   void start(quint16 port);
   void stop();
@@ -38,12 +39,17 @@ class PanelLink : public QObject {
   void frame(const QImage& image, quint32 sequence, bool secondary);
   // Direct connection in the GUI thread. The view copies the patch before read() resumes.
   void patch(QSize canvas, QRect area, QByteArrayView bytes, bool secondary);
+  // Direct connection in the GUI thread. Pointer into shared-memory slot valid until consumedSeq >= seq or shmReset.
+  void shmPatch(QSize canvas, QRect area, const uchar* bytes, qsizetype size, quint32 seq, quint32* consumedSeq);
+  void shmReset();
+  void batchComplete();
   void power(bool on, quint32 refreshHz);
   void relativeAvailable();
   void connectedChanged(bool connected);
 
  private:
   void resetInput();
+  void unmapShm();
   bool beginMessage();
   void read();
   void send(const quint32 words[5]);
@@ -63,6 +69,10 @@ class PanelLink : public QObject {
   bool native_ = false, directImages_ = false, negotiated_ = false;
   bool queriedRelative_ = false, relative_ = false, hostMotion_ = false;
   bool dual_ = false, secondary_ = false, pixelMotion_ = false;
+  bool queriedShm_ = false;
+  quint8* shmBase_ = nullptr;
+  size_t shmSize_ = 0;
+  quint32 shmSlotBytes_ = 0;
   QSize trackedPanel_;
   QPoint trackedCursor_;
   void sendDelta(float dx, float dy, quint32 buttons, bool inPixels);

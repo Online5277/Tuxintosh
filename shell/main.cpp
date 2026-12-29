@@ -88,16 +88,26 @@ void showFullscreen(QMainWindow& window, QPointer<QScreen> target) {
 int main(int argc, char** argv) {
   // The top-level backing store and shared OpenGL contexts can be created
   // while Qt starts. Give them the same interval as the panel widget.
+  // Under Wayland/XWayland, the host compositor already presents tear-free;
+  // swapInterval(0) prevents glXSwapBuffers from stalling Qt's input/TCP loop.
+  bool unpacedArg = false;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--") == 0) break;
     if (std::strcmp(argv[i], "--kernel-arg") == 0) { ++i; continue; }
     if (std::strcmp(argv[i], "--unpaced") != 0 && std::strcmp(argv[i], "--uncapped") != 0) continue;
+    unpacedArg = true;
+    break;
+  }
+  const bool waylandNoVsync = qEnvironmentVariableIsSet("WAYLAND_DISPLAY") &&
+                              qEnvironmentVariable("TUX_VSYNC") != QLatin1String("1");
+  const bool noVsync = unpacedArg || waylandNoVsync ||
+                       qEnvironmentVariable("TUX_VSYNC") == QLatin1String("0");
+  if (noVsync) {
     QSurfaceFormat format = QSurfaceFormat::defaultFormat();
     format.setSwapInterval(0);
     QSurfaceFormat::setDefaultFormat(format);
-    QCoreApplication::setAttribute(Qt::AA_CompressHighFrequencyEvents, false);
-    break;
   }
+  QCoreApplication::setAttribute(Qt::AA_CompressHighFrequencyEvents, false);
   QApplication app(argc, argv);
   QApplication::setOrganizationName(QStringLiteral("Apfelkern"));
   QApplication::setApplicationName(QStringLiteral("Apfelkern"));

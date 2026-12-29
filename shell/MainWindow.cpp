@@ -198,6 +198,16 @@ MainWindow::MainWindow(const Options& options) : options_(options) {
     (secondary ? rightView_ : view_)->setPatch(canvas, rect, bytes);
     if (!secondary) received();
   }, Qt::DirectConnection);
+  connect(link_, &PanelLink::shmPatch, this,
+          [this, received](QSize canvas, QRect rect, const uchar* bytes, qsizetype size, quint32 seq, quint32* consumedSeq) {
+            view_->setShmPatch(canvas, rect, bytes, size, seq, consumedSeq);
+            received();
+          }, Qt::DirectConnection);
+  connect(link_, &PanelLink::shmReset, view_, &PanelView::clearShm, Qt::DirectConnection);
+  connect(link_, &PanelLink::batchComplete, this, [this] {
+    view_->flushFrame();
+    if (rightView_) rightView_->flushFrame();
+  }, Qt::DirectConnection);
   connect(link_, &PanelLink::power, this, [this](bool on, quint32 hz) {
     view_->setTargetHz(hz);
     view_->setPower(on);
@@ -234,7 +244,9 @@ MainWindow::~MainWindow() {
   stopKernel();
 }
 
-void MainWindow::log(const QString& line) { log_->appendPlainText(line); }
+void MainWindow::log(const QString& line) {
+  if (!options_.fullscreen) log_->appendPlainText(line);
+}
 
 void MainWindow::startKernel() {
   if (closing_) return;

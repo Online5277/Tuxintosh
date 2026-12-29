@@ -178,6 +178,12 @@ struct Table {
   shm::Lock pressure_lock;  // Apfelkern: history and publication only
   pressure::SwapHistory pressure_history;
   std::atomic<int32_t> will_shutdown;  // Apfelkern: the IOPM shutdown latch for this boot
+  // Apfelkern: pre-exit focus handoff so abrupt GUI exits (e.g. System Settings)
+  // keep their menu bar alive while Finder or the next app takes ownership.
+  std::atomic<int32_t> front_watch_pid;
+  std::atomic<int32_t> front_exiting_pid;
+  std::atomic<uint32_t> front_exit_seq;
+  std::atomic<uint32_t> front_handoff_seq;
   bool subreaper;  // Apfelkern: true only for a verified PID 1 host reaper.
   bool terminal_reboot;  // Apfelkern: set only after an accepted reboot, under the table lock.
   // Apfelkern: the reaper may beat another process's EVFILT_PROC
@@ -902,10 +908,40 @@ void stay_if_ending() {
   while (true) pause();  // (until the host ends the process)
 }
 
+int32_t front_exit_watch(int32_t watch_pid, int32_t timeout_ms) {
+  if (!g) return 0;
+  if (watch_pid < 0) {
+    g->front_watch_pid.store(0, std::memory_order_release);
+    g->front_exiting_pid.store(0, std::memory_order_release);
+    shm::wake_all(&g->front_handoff_seq);
+    return 0;
+  }
+  const uint32_t seq = g->front_exit_seq.load(std::memory_order_acquire);
+  g->front_watch_pid.store(watch_pid, std::memory_order_release);
+  if (watch_pid > 0 && g->front_exiting_pid.load(std::memory_order_acquire) == watch_pid) {
+    return g->front_exiting_pid.exchange(0, std::memory_order_acq_rel);
+  }
+  if (timeout_ms > 0) {
+    shm::wait(&g->front_exit_seq, seq, static_cast<int64_t>(timeout_ms) * 1000000ll);
+  }
+  return g->front_exiting_pid.exchange(0, std::memory_order_acq_rel);
+}
+
 void on_exit(int status) {
   int none = 0;
   if (!g_ending.compare_exchange_strong(none, gettid(), std::memory_order_acq_rel)) stay_if_ending();
   if (!g) return;
+  // Notify apfelkern-session BEFORE mark_exited() and ipc::task_destroy() so
+  // WindowServer and LaunchServices keep the menu bar solid while the next
+  // foreground app (Finder or another open window) takes ownership cleanly.
+  if (g->will_shutdown.load(std::memory_order_relaxed) == 0 &&
+      self().pid > 1 &&
+      g->front_watch_pid.load(std::memory_order_acquire) == self().pid) {
+    const uint32_t hseq = g->front_handoff_seq.load(std::memory_order_acquire);
+    g->front_exiting_pid.store(self().pid, std::memory_order_release);
+    shm::wake_all(&g->front_exit_seq);
+    shm::wait(&g->front_handoff_seq, hseq, 140ll * 1000000ll);
+  }
   if (self().pid == 1 || log_on(Log::kLoad))
     logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
   AppEvent announced;

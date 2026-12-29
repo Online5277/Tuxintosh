@@ -270,8 +270,8 @@ void PanelView::setPerformanceOverlay(bool enabled) {
   }
   // Start a fresh sample on every enable, excluding all time the label was hidden.
   delivered_ = sampled_ = painted_ = presented_ = 0;
-  drawn_ = rendered_ = intervals_ = 0;
-  intervalNs_ = sampleNs_ = 0;
+  drawn_ = rendered_ = intervals_ = uploads_ = 0;
+  intervalNs_ = uploadNs_ = sampleNs_ = 0;
   lastPresentNs_ = -1;
   clock_.start();
   sampleTimer_.start(1000);
@@ -309,8 +309,11 @@ void PanelView::framePresented() {
   ++rendered_;
   const qint64 now = clock_.nsecsElapsed();
   if (lastPresentNs_ >= 0) {
-    intervalNs_ += now - lastPresentNs_;
-    ++intervals_;
+    const qint64 dt = now - lastPresentNs_;
+    if (dt < 50000000) {
+      intervalNs_ += dt;
+      ++intervals_;
+    }
   }
   lastPresentNs_ = now;
 }
@@ -337,17 +340,19 @@ void PanelView::samplePerformance() {
     overlay_->setText(text);
     positionOverlay();
   }
+  const double uploadMs = uploads_ ? uploadNs_ / (1e6 * uploads_) : 0.0;
   qInfo().noquote() << QStringLiteral("Apfelkern performance t_ms=%1 elapsed_ms=%2 rendered=%3 delivered=%4 "
-                                     "rendered_fps=%5 delivered_fps=%6 target_hz=%7 frame_ms=%8 renderer=%9 "
-                                     "draws=%10 draw_fps=%11 idle=%12 unpaced=%13")
+                                     "rendered_fps=%5 delivered_fps=%6 target_hz=%7 frame_ms=%8 upload_ms=%9 renderer=%10 "
+                                     "draws=%11 draw_fps=%12 idle=%13 unpaced=%14")
                            .arg(now / 1000000).arg(elapsed / 1e6, 0, 'f', 2).arg(rendered_).arg(received)
                            .arg(fps, 0, 'f', 2).arg(incoming, 0, 'f', 2).arg(targetHz_)
                            .arg(intervals_ ? QString::number(ms, 'f', 3) : QStringLiteral("na"))
+                           .arg(uploads_ ? QString::number(uploadMs, 'f', 3) : QStringLiteral("na"))
                            .arg(gpu_ ? QStringLiteral("OpenGL") : QStringLiteral("QPainter"))
                            .arg(drawn_).arg(drawFps, 0, 'f', 2).arg(int(idle)).arg(int(unpaced_));
   if (!rendered_) lastPresentNs_ = -1;
-  drawn_ = rendered_ = intervals_ = 0;
-  intervalNs_ = 0;
+  drawn_ = rendered_ = intervals_ = uploads_ = 0;
+  intervalNs_ = uploadNs_ = 0;
 }
 
 void PanelView::setFrame(const QImage& image) {
@@ -386,6 +391,37 @@ void PanelView::setPatch(QSize canvas, QRect area, QByteArrayView bytes) {
     }
   }
   repaintArea(area, resized);
+}
+
+void PanelView::clearShm() {
+  if (gpu_) gpu_->clearPendingShm();
+}
+
+void PanelView::setShmPatch(QSize canvas, QRect area, const uchar* bytes, qsizetype size,
+                            quint32 seq, quint32* consumedSeq) {
+  const bool resized = image_.size() != canvas;
+  if (!gpu_ || !gpu_->isReady() || (resized && area != QRect(QPoint(), canvas))) {
+    setPatch(canvas, area, QByteArrayView(reinterpret_cast<const char*>(bytes), size));
+    if (consumedSeq) __atomic_store_n(consumedSeq, seq, __ATOMIC_RELEASE);
+    return;
+  }
+  if (resized || image_.format() != QImage::Format_RGB32) {
+    image_ = QImage(canvas, QImage::Format_RGB32);
+    requestCapture();
+    updateGeometry();
+    positionOverlay();
+    refreshHostCursor();
+  }
+  if (sampleTimer_.isActive()) ++delivered_;
+  if (gpu_->geometry() != rect()) gpu_->setGeometry(rect());
+  if (!gpu_->queueShm(canvas, area, bytes, seq, consumedSeq)) {
+    setPatch(canvas, area, QByteArrayView(reinterpret_cast<const char*>(bytes), size));
+    if (consumedSeq) __atomic_store_n(consumedSeq, seq, __ATOMIC_RELEASE);
+  }
+}
+
+void PanelView::flushFrame() {
+  if (gpu_) gpu_->flushUpdate();
 }
 
 void PanelView::repaintArea(QRect area, bool resized) {

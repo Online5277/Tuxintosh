@@ -71,6 +71,40 @@ class TestDisplayMode(unittest.TestCase):
     def test_wallpaper_aerials_excluded_from_metal(self):
         self.assertIn("WallpaperAgent", launcher.GPU_EXCLUDE)
         self.assertIn("WallpaperAerialsExtension", launcher.GPU_EXCLUDE)
+        self.assertIn("/System/Applications/System Settings.app/", launcher.SETTINGS_GPU_EXCLUDE)
+        self.assertIn("/System/Library/ExtensionKit/Extensions/", launcher.SETTINGS_GPU_EXCLUDE)
+
+    def test_vulkan_icd_selection(self):
+        self.assertEqual(launcher.select_vulkan_icd("amd")[0], launcher.AMD_ICD)
+        self.assertEqual(launcher.select_vulkan_icd("igpu")[0], launcher.AMD_ICD)
+        self.assertEqual(launcher.select_vulkan_icd("nvidia")[0], launcher.NVIDIA_ICD)
+        self.assertEqual(launcher.select_vulkan_icd("dgpu")[0], launcher.NVIDIA_ICD)
+
+    def test_nvidia_powermizer_handles_missing_or_failing_binary(self):
+        with patch.object(launcher.Path, "is_file", return_value=False):
+            self.assertFalse(launcher.set_nvidia_powermizer(1))
+        with patch.object(launcher.Path, "is_file", return_value=True):
+            with patch.object(launcher.subprocess, "run", side_effect=OSError("no display")):
+                self.assertFalse(launcher.set_nvidia_powermizer(1))
+            ok = type("R", (), {"returncode": 0})()
+            with patch.object(launcher.subprocess, "run", return_value=ok) as run_mock:
+                self.assertTrue(launcher.set_nvidia_powermizer(1))
+                self.assertTrue(launcher.set_nvidia_powermizer(0))
+                self.assertEqual(run_mock.call_count, 2)
+
+    def test_nvidia_core_clocks_non_interactive(self):
+        with patch.object(launcher.Path, "is_file", return_value=False):
+            self.assertFalse(launcher.set_nvidia_core_clocks("2200,3090"))
+        with patch.object(launcher.Path, "is_file", return_value=True):
+            fail = type("R", (), {"returncode": 1})()
+            with patch.object(launcher.subprocess, "run", return_value=fail):
+                self.assertFalse(launcher.set_nvidia_core_clocks("2200,3090"))
+            ok = type("R", (), {"returncode": 0})()
+            with patch.object(launcher.subprocess, "run", return_value=ok) as run_mock:
+                self.assertTrue(launcher.set_nvidia_core_clocks("2200,3090"))
+                self.assertTrue(launcher.set_nvidia_core_clocks(None))
+                self.assertIn("-lgc", run_mock.call_args_list[0].args[0])
+                self.assertIn("-rgc", run_mock.call_args_list[1].args[0])
 
 
 if __name__ == "__main__":
