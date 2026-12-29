@@ -734,8 +734,14 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     BOOL full=(crop.size.width<=0 || crop.size.height<=0 ||
               NSEqualRects(crop,NSMakeRect(0,0,w,h)));
     BOOL sample=pipeline && (token || forceOpaque || !full);
-    if((sample||token) && (source.width!=w || source.height!=h)) {
+    // On unified-memory GPUs (e.g. AMD Radeon iGPUs), reims-vgpu lays a single-mip
+    // 2D Managed texture directly over its CPU buffer, so replaceRegion: never issues
+    // a Vulkan staging copy for the portal layer to intercept. Requesting 2 mip levels
+    // keeps source as a two-copy optimal VkImage so level-0 markers always reach the layer.
+    NSUInteger wantMips=(token && gpu.hasUnifiedMemory) ? 2 : 1;
+    if((sample||token) && (source.width!=w || source.height!=h || source.mipmapLevelCount!=wantMips)) {
         MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+        desc.mipmapLevelCount=wantMips;
         desc.storageMode=MTLStorageModeManaged;desc.usage=MTLTextureUsageShaderRead;
         source=[gpu newTextureWithDescriptor:desc];
     }
@@ -753,7 +759,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
         if(frames<3)fprintf(stderr,"gpu texture app=%u seq=%u\n",pid,token);
         if(!pipeline) {
             id<MTLBlitCommandEncoder> fallback=[cmd blitCommandEncoder];
-            [fallback copyFromTexture:source toTexture:target];
+            [fallback copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(w,h,1) toTexture:target destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
             [fallback endEncoding];
         }
     } else {

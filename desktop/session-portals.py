@@ -22,8 +22,16 @@ ACTIVATE=('DISPLAY','WAYLAND_DISPLAY','XAUTHORITY','XDG_CURRENT_DESKTOP',
 XDPH='org.freedesktop.impl.portal.desktop.hyprland'
 GTK='org.freedesktop.impl.portal.desktop.gtk'
 FRONT='org.freedesktop.portal.Desktop'
-BINS={XDPH:'/usr/libexec/xdg-desktop-portal-hyprland',
-      GTK:'/usr/libexec/xdg-desktop-portal-gtk', FRONT:'/usr/libexec/xdg-desktop-portal'}
+def _portal_bin(name):
+    for base in ('/usr/libexec', '/usr/lib'):
+        path = os.path.join(base, name)
+        if os.access(path, os.X_OK):
+            return path
+    return os.path.join('/usr/libexec', name)
+
+BINS={XDPH:_portal_bin('xdg-desktop-portal-hyprland'),
+      GTK:_portal_bin('xdg-desktop-portal-gtk'),
+      FRONT:_portal_bin('xdg-desktop-portal')}
 SILENT=dict(stdin=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True)
 
 def private_dir(p):
