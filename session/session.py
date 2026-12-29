@@ -768,20 +768,20 @@ def handle_asus(action):
             pass
         return 1
     if action == 'rog-center':
-        support = HOME / '.local/share/Apfelkern/root/Library/Application Support/Apfelkern'
+        caches = HOME / '.local/share/Apfelkern/root/Users/darwin/Library/Caches/Apfelkern'
         app_bundle = HOME / '.local/share/Apfelkern/root/Applications/ROG Control Center.app'
-        if support.is_dir() and app_bundle.is_dir():
+        if caches.is_dir() and app_bundle.is_dir():
             import struct
+            tmp = caches / f'.host-launch-{os.getpid()}'
             try:
-                tmp = support / f'.host-launch-{os.getpid()}'
-                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+                fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
                 try:
                     with contextlib.suppress(OSError):
                         os.setxattr(fd, 'user.idroid.owner', struct.pack('<II', 501, 20))
                     os.write(fd, b'/Applications/ROG Control Center.app\n')
                 finally:
                     os.close(fd)
-                os.replace(tmp, support / 'host-launch')
+                os.replace(tmp, caches / 'host-launch')
                 _hud('ROG Control', 'Opening…', icon='rog', accent='red', note='Inside Tuxintosh')
                 return 0
             except OSError:

@@ -168,13 +168,15 @@ static void poll_host_launch(void* timer, void* context) {
   (void)context;
   if (getppid() != owner) _exit(0);
   // O_RDONLY (0) | O_NONBLOCK (0x4) | O_NOFOLLOW (0x100) | O_CLOEXEC (0x1000000) on Darwin
-  static const char req_path[] = "/Library/Application Support/Apfelkern/host-launch";
+  // Lives in /Users/darwin/Library/Caches/Apfelkern so the darwin (501) menu process
+  // can atomically unlink it before launching.
+  static const char req_path[] = "/Users/darwin/Library/Caches/Apfelkern/host-launch";
   int fd = open(req_path, 0 | 0x4 | 0x100 | 0x1000000);
   if (fd < 0) return;
   char buf[256];
   long n = read(fd, buf, sizeof buf - 1);
   close(fd);
-  unlink(req_path);
+  if (unlink(req_path) != 0) return;
   if (n <= 0) return;
   while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) --n;
   buf[n] = '\0';
@@ -189,7 +191,15 @@ static void poll_host_launch(void* timer, void* context) {
     id url = ((id (*)(id, id, id))message)(nsurl, sel("fileURLWithPath:"), str(buf));
     id ws = send(ws_cls, "sharedWorkspace");
     if (url && ws) {
-      ((signed char (*)(id, id, id))message)(ws, sel("openURL:"), url);
+      id cfg_cls = get_class("NSWorkspaceOpenConfiguration");
+      id cfg = cfg_cls ? send(cfg_cls, "configuration") : 0;
+      if (cfg) {
+        ((void (*)(id, id, signed char))message)(cfg, sel("setActivates:"), 1);
+        ((void (*)(id, id, id, id, id))message)(
+            ws, sel("openApplicationAtURL:configuration:completionHandler:"), url, cfg, 0);
+      } else {
+        ((signed char (*)(id, id, id))message)(ws, sel("openURL:"), url);
+      }
       dprintf(g_menu_log_fd, "apfelkern-session: host-launch opened %s\n", buf);
     }
   }
