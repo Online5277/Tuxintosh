@@ -361,13 +361,54 @@ def read_backlight(root=BACKLIGHT_DIR):
         return None
     if max_val <= 0:
         return None
+    try:
+        kind = (dev / "type").read_text().strip()
+    except OSError:
+        kind = ""
     cur_val = max(0, min(max_val, cur_val))
-    return {"device": dev.name, "cur": cur_val, "max": max_val, "percent": round(cur_val * 100 / max_val)}
+    return {"device": dev.name, "type": kind, "cur": cur_val, "max": max_val, "percent": round(cur_val * 100 / max_val)}
 
 
-def set_backlight_percent(device, max_val, pct):
-    clamped = max(2, min(100, int(round(pct))))
+def _apply_hyprsunset_gamma(pct, gui_env=None):
+    if not shutil.which("hyprsunset") or not shutil.which("hyprctl"):
+        return False
+    env = dict(os.environ)
+    env.update(gui_env or {})
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return False
+    clamped = max(15, min(100, int(round(pct))))
+    try:
+        r = subprocess.run(
+            ["/usr/bin/hyprctl", "hyprsunset", "gamma", str(clamped)],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=1.5,
+        )
+        if r.returncode == 0:
+            return True
+        subprocess.Popen(
+            ["/usr/bin/hyprsunset"], env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+        for _ in range(15):
+            time.sleep(0.05)
+            r = subprocess.run(
+                ["/usr/bin/hyprctl", "hyprsunset", "gamma", str(clamped)],
+                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=1.5,
+            )
+            if r.returncode == 0:
+                return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return False
+
+
+def set_backlight_percent(device, max_val, pct, dev_type="", gui_env=None):
+    use_gamma = (dev_type != "raw") and bool(shutil.which("hyprsunset"))
+    clamped = max(15 if use_gamma else 2, min(100, int(round(pct))))
     raw = max(1 if max_val >= 20 else 0, min(max_val, round(clamped * max_val / 100)))
+    hw_ok = False
     try:
         res = subprocess.run(
             [
@@ -381,9 +422,11 @@ def set_backlight_percent(device, max_val, pct):
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             timeout=2,
         )
-        return res.returncode == 0
+        hw_ok = res.returncode == 0
     except (OSError, subprocess.SubprocessError):
-        return False
+        hw_ok = False
+    gamma_ok = _apply_hyprsunset_gamma(clamped, gui_env=gui_env) if use_gamma else False
+    return hw_ok or gamma_ok
 
 
 # ---- Wi-Fi password overlay (GTK3 layer-shell on Hyprland, kdialog/zenity fallback) ----
@@ -1004,7 +1047,10 @@ class SystemControls:
             return
 
         def worker():
-            set_backlight_percent(info["device"], info["max"], target)
+            set_backlight_percent(
+                info["device"], info["max"], target,
+                dev_type=info.get("type", ""), gui_env=self._gui_env,
+            )
             if self._refresh_brightness():
                 self._notify_change()
 

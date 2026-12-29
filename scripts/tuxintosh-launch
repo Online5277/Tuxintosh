@@ -33,6 +33,15 @@ AMD_ICD = "/usr/share/vulkan/icd.d/radeon_icd.json"
 ICD = NVIDIA_ICD
 
 
+def set_process_nice(pid, level):
+    """Best-effort nice adjustment (respects RLIMIT_NICE without requiring sudo)."""
+    try:
+        os.setpriority(os.PRIO_PROCESS, int(pid), int(level))
+        return True
+    except OSError:
+        return False
+
+
 def set_nvidia_powermizer(mode):
     """Best-effort passwordless NVIDIA PowerMizer toggle (1=MaxPerf, 0=Adaptive)."""
     if not Path("/usr/bin/nvidia-settings").is_file():
@@ -173,6 +182,7 @@ class SpeakerClient:
             start = time.monotonic()
             try:
                 self.process = subprocess.Popen(self.command, stdin=subprocess.DEVNULL)
+                set_process_nice(self.process.pid, -8)
                 while not self.done.wait(1):
                     if self.process.poll() is not None:
                         note(f"Speaker player exited ({self.process.returncode}). Reconnecting.")
@@ -571,6 +581,13 @@ def mac_heap_defaults():
 
 
 def main():
+    # Undo inherited low-priority nice (e.g. +16 from plasmalogin-helper under
+    # ananicy-cpp's "Launcher" rule) so ikernel/WindowServer/apps run at normal 0.
+    try:
+        if os.getpriority(os.PRIO_PROCESS, 0) > 0:
+            os.setpriority(os.PRIO_PROCESS, 0, 0)
+    except (OSError, TypeError):
+        pass
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--display-only", action="store_true", help="use the original kernel with NVIDIA display scaling")
@@ -748,6 +765,7 @@ def run_desktop(args, monitor, lock, previous):
                 if not (DEFAULT_ROOT / "System/Library/Extensions" / BUNDLE / "Contents/MacOS/reims-graphics").is_file():
                     raise RuntimeError("Metal driver missing from the Mac")
                 host = begin_gpu(addr, args.diagnostic, portal_dir, icd_path=icd_path)
+                set_process_nice(host.pid, -6)
             except (OSError, RuntimeError) as exc:
                 note(f"{exc}. Using the original display mode.")
             else:
@@ -867,6 +885,7 @@ def run_desktop(args, monitor, lock, previous):
                          "--socket", bat_sock, "--watch-pid", str(os.getpid())],
                         stdin=subprocess.DEVNULL,
                     )
+                    set_process_nice(battery.pid, 5)
             except (OSError, KeyError, RuntimeError) as exc:
                 note(f"Battery reporting unavailable: {exc}")
         bridge = HERE / "bin/microphone.py"
@@ -892,6 +911,7 @@ def run_desktop(args, monitor, lock, previous):
                 radio = subprocess.Popen(["/usr/bin/python3", "-I", links,
                                           "--state-dir", DEFAULT_ROOT / "Library/Application Support/Apfelkern",
                                           "--watch-pid", str(os.getpid())], stdin=subprocess.DEVNULL)
+                set_process_nice(radio.pid, 5)
             except OSError as exc:
                 note(f"Linux connection tracking unavailable: {exc}")
         reader = HERE / "bin/disk-images.py"
@@ -908,6 +928,7 @@ def run_desktop(args, monitor, lock, previous):
                                           "--root", DEFAULT_ROOT, "--state", STATE,
                                           "--watch-pid", str(os.getpid())] +
                                          (["--volumes"] if volumes else []), stdin=subprocess.DEVNULL)
+                set_process_nice(disks.pid, 5)
                 if volumes:
                     cmd.append("--kernel-arg=--image-volumes")
                     note("Read-only disk images enabled.")
@@ -942,6 +963,7 @@ def run_desktop(args, monitor, lock, previous):
                 note(f"Apple shortcuts and extended clipboard unavailable: {exc}")
         shell_log = STATE / "shell.log"
         window = subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE)
+        set_process_nice(window.pid, -4)
         threading.Thread(target=tee_shell_log, args=(window.stderr, shell_log), daemon=True).start()
         window_fd = os.pidfd_open(window.pid)
         resources.callback(os.close, window_fd)

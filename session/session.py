@@ -470,52 +470,100 @@ def is_asus_auto_brightness():
         return False
 
 
+def _hyprsunset_set_gamma(pct, env):
+    """Apply hardware CRTC LUT brightness via hyprsunset when firmware backlight is a no-op."""
+    if not os.access('/usr/bin/hyprsunset', os.X_OK) or not env.get('HYPRLAND_INSTANCE_SIGNATURE'):
+        return False
+    clamped = max(15, min(100, int(round(pct))))
+    r = subprocess.run(['/usr/bin/hyprctl', 'hyprsunset', 'gamma', str(clamped)], env=env,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=1.5)
+    if r.returncode == 0:
+        return True
+    # Lazy-start hyprsunset inside this Hyprland session if not yet running.
+    with contextlib.suppress(OSError):
+        subprocess.Popen(['/usr/bin/hyprsunset'], env=env,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    for _ in range(15):
+        time.sleep(0.05)
+        r = subprocess.run(['/usr/bin/hyprctl', 'hyprsunset', 'gamma', str(clamped)], env=env,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=1.5)
+        if r.returncode == 0:
+            return True
+    return False
+
+
 def adjust_brightness(delta_text):
-    """Step the laptop internal backlight via systemd-logind (no sudo)."""
+    """Step display brightness via systemd-logind, with hyprsunset CRTC LUT fallback."""
     try:
         delta = int(delta_text)
     except ValueError:
         return 64
+    env = _hypr_env()
     bl_root = Path('/sys/class/backlight')
-    try:
+    devs = []
+    with contextlib.suppress(OSError):
         devs = sorted(p for p in bl_root.iterdir() if p.is_dir())
-    except OSError:
-        return 1
-    if not devs:
-        return 1
     order = {'raw': 0, 'platform': 1, 'firmware': 2}
-    def rank(entry):
+    def dev_type(entry):
         try:
-            kind = (entry / 'type').read_text().strip()
+            return (entry / 'type').read_text().strip()
         except OSError:
-            kind = ''
-        return (order.get(kind, 3), entry.name)
-    dev = min(devs, key=rank)
-    try:
-        max_val = int((dev / 'max_brightness').read_text().strip())
-        cur_val = int((dev / 'brightness').read_text().strip())
-    except (OSError, ValueError):
+            return ''
+    dev = min(devs, key=lambda e: (order.get(dev_type(e), 3), e.name)) if devs else None
+    kind = dev_type(dev) if dev else ''
+    use_gamma = (dev is None) or (kind != 'raw' and os.access('/usr/bin/hyprsunset', os.X_OK))
+    state_file = Path(env['XDG_RUNTIME_DIR']) / 'tuxintosh-brightness.state'
+
+    cur_pct = 100
+    max_val = 0
+    if dev is not None:
+        try:
+            max_val = int((dev / 'max_brightness').read_text().strip())
+            cur_val = int((dev / 'brightness').read_text().strip())
+            if max_val > 0:
+                cur_pct = round(max(0, min(max_val, cur_val)) * 100 / max_val)
+        except (OSError, ValueError):
+            max_val = 0
+    elif state_file.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            cur_pct = int(state_file.read_text().strip())
+
+    min_pct = 15 if use_gamma else 2
+    target_pct = max(min_pct, min(100, cur_pct + delta))
+    hw_ok = False
+    if dev is not None and max_val > 0:
+        raw = max(1 if max_val >= 20 else 0, min(max_val, round(target_pct * max_val / 100)))
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            res = subprocess.run(
+                ['/usr/bin/busctl', 'call', 'org.freedesktop.login1',
+                 '/org/freedesktop/login1/session/auto', 'org.freedesktop.login1.Session',
+                 'SetBrightness', 'ssu', 'backlight', dev.name, str(raw)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=2)
+            if res.returncode == 0:
+                hw_ok = True
+                target_pct = round(raw * 100 / max_val)
+
+    gamma_ok = False
+    if use_gamma:
+        gamma_ok = _hyprsunset_set_gamma(target_pct, env)
+    elif kind == 'raw' and os.access('/usr/bin/hyprsunset', os.X_OK):
+        # Native GPU backlight available: ensure gamma stays at neutral 100%.
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(['/usr/bin/hyprctl', 'hyprsunset', 'gamma', '100'], env=env,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=0.5)
+
+    if not hw_ok and not gamma_ok:
         return 1
-    if max_val <= 0:
-        return 1
-    cur_pct = round(max(0, min(max_val, cur_val)) * 100 / max_val)
-    target_pct = max(2, min(100, cur_pct + delta))
-    raw = max(1 if max_val >= 20 else 0, min(max_val, round(target_pct * max_val / 100)))
-    try:
-        res = subprocess.run(
-            ['/usr/bin/busctl', 'call', 'org.freedesktop.login1',
-             '/org/freedesktop/login1/session/auto', 'org.freedesktop.login1.Session',
-             'SetBrightness', 'ssu', 'backlight', dev.name, str(raw)],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=2)
-        if res.returncode != 0:
-            return 1
-        actual_pct = round(raw * 100 / max_val)
-        suffix = ' (RCC Auto-Brightness On)' if is_asus_auto_brightness() else ''
-        _hud(f'Brightness: {actual_pct}%{suffix}')
-        return 0
-    except (OSError, subprocess.SubprocessError):
-        return 1
+    with contextlib.suppress(OSError):
+        state_file.write_text(f'{target_pct}\n')
+    suffix = ' (GPU LUT)' if gamma_ok else (' (RCC Auto-Brightness On)' if is_asus_auto_brightness() else '')
+    _hud(f'Brightness: {target_pct}%{suffix}')
+    return 0
 
 
 def _wpctl_read_volume(target):
@@ -724,6 +772,12 @@ def main():
         return notify(sys.argv[1])
     if sys.argv[1] not in ('login', 'private-login'):
         return 64
+    # Display managers (e.g. plasmalogin-helper under ananicy-cpp's "Launcher" rule)
+    # can start the login session at nice +16. Reset to normal priority (0) before
+    # launching the compositor and guest so GPU/audio/WindowServer aren't starved.
+    with contextlib.suppress(OSError, TypeError):
+        if os.getpriority(os.PRIO_PROCESS, 0) > 0:
+            os.setpriority(os.PRIO_PROCESS, 0, 0)
     # This is only a display-manager entry. Never nest a compositor on an
     # active desktop, or turn a terminal in GNOME into a session switcher.
     if any(os.getenv(k) for k in ('DISPLAY', 'WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'HYPRLAND_INSTANCE_SIGNATURE')):
