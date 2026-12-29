@@ -329,6 +329,14 @@ def parse_wpctl_sinks(output):
 
 # ---- Backlight helpers (systemd-logind, no sudo) ----
 
+def read_asus_auto_brightness():
+    path = Path("/sys/class/firmware-attributes/asus-armoury/attributes/screen_auto_brightness/current_value")
+    try:
+        return path.read_text().strip() == "1"
+    except OSError:
+        return False
+
+
 def read_backlight(root=BACKLIGHT_DIR):
     try:
         devs = sorted(p for p in Path(root).iterdir() if p.is_dir())
@@ -752,11 +760,15 @@ class SystemControls:
         nearest = min(BRIGHTNESS_PRESETS, key=lambda p: abs(p - pct))
         menu = [
             {"id": 2001, "label": f"Display Brightness: {pct}%", "enabled": False},
+        ]
+        if read_asus_auto_brightness():
+            menu.append({"id": 2004, "label": "Auto-Brightness is On in RCC", "enabled": False})
+        menu.extend([
             {"separator": True},
             {"id": 2002, "label": "Brighter (+10%)", "enabled": pct < 100},
             {"id": 2003, "label": "Dimmer (-10%)", "enabled": pct > 2},
             {"separator": True},
-        ]
+        ])
         for idx, preset in enumerate(BRIGHTNESS_PRESETS):
             menu.append({
                 "id": 2100 + idx,

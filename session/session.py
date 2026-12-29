@@ -442,6 +442,34 @@ class Controller:
             self.boot_mac()
 
 
+def _hypr_env():
+    env = dict(os.environ)
+    if not env.get('XDG_RUNTIME_DIR'):
+        env['XDG_RUNTIME_DIR'] = f'/run/user/{os.getuid()}'
+    return env
+
+
+def _hud(message, icon=-1, color='rgb(2a84ff)', ms=1400):
+    if not os.environ.get('HYPRLAND_INSTANCE_SIGNATURE'):
+        return
+    env = _hypr_env()
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(['/usr/bin/hyprctl', 'dismissnotify'], env=env,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=0.5)
+        subprocess.run(['/usr/bin/hyprctl', 'notify', str(icon), str(ms), color, str(message)],
+                       env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=0.5)
+
+
+def is_asus_auto_brightness():
+    path = Path('/sys/class/firmware-attributes/asus-armoury/attributes/screen_auto_brightness/current_value')
+    try:
+        return path.read_text().strip() == '1'
+    except OSError:
+        return False
+
+
 def adjust_brightness(delta_text):
     """Step the laptop internal backlight via systemd-logind (no sudo)."""
     try:
@@ -480,17 +508,206 @@ def adjust_brightness(delta_text):
              'SetBrightness', 'ssu', 'backlight', dev.name, str(raw)],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             timeout=2)
-        return 0 if res.returncode == 0 else 1
+        if res.returncode != 0:
+            return 1
+        actual_pct = round(raw * 100 / max_val)
+        suffix = ' (RCC Auto-Brightness On)' if is_asus_auto_brightness() else ''
+        _hud(f'Brightness: {actual_pct}%{suffix}')
+        return 0
     except (OSError, subprocess.SubprocessError):
         return 1
+
+
+def _wpctl_read_volume(target):
+    try:
+        out = subprocess.check_output(['/usr/bin/wpctl', 'get-volume', target],
+                                      text=True, stderr=subprocess.DEVNULL, timeout=1.5).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None, False
+    m = re.search(r'([0-9]+(?:\.[0-9]+)?)', out)
+    pct = round(float(m.group(1)) * 100) if m else 0
+    return pct, ('MUTED' in out)
+
+
+def handle_volume(action):
+    """Handle hardware Volume +/-/Mute and Mic Mute keys via PipeWire wpctl."""
+    wpctl = '/usr/bin/wpctl'
+    if not os.access(wpctl, os.X_OK):
+        return 1
+    try:
+        if action == 'up':
+            subprocess.run([wpctl, 'set-mute', '@DEFAULT_AUDIO_SINK@', '0'],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+            subprocess.run([wpctl, 'set-volume', '-l', '1.0', '@DEFAULT_AUDIO_SINK@', '5%+'],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+            pct, muted = _wpctl_read_volume('@DEFAULT_AUDIO_SINK@')
+            if pct is not None:
+                _hud('Volume: Muted' if muted else f'Volume: {pct}%')
+            return 0
+        if action == 'down':
+            subprocess.run([wpctl, 'set-volume', '@DEFAULT_AUDIO_SINK@', '5%-'],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+            pct, muted = _wpctl_read_volume('@DEFAULT_AUDIO_SINK@')
+            if pct is not None:
+                _hud('Volume: Muted' if muted else f'Volume: {pct}%')
+            return 0
+        if action == 'mute':
+            subprocess.run([wpctl, 'set-mute', '@DEFAULT_AUDIO_SINK@', 'toggle'],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+            pct, muted = _wpctl_read_volume('@DEFAULT_AUDIO_SINK@')
+            if pct is not None:
+                _hud('Volume: Muted' if muted else f'Volume: {pct}%',
+                     color='rgb(ff6b6b)' if muted else 'rgb(2a84ff)')
+            return 0
+        if action == 'mic-mute':
+            subprocess.run([wpctl, 'set-mute', '@DEFAULT_AUDIO_SOURCE@', 'toggle'],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+            _, muted = _wpctl_read_volume('@DEFAULT_AUDIO_SOURCE@')
+            _hud('Microphone: Muted' if muted else 'Microphone: Active',
+                 color='rgb(ff6b6b)' if muted else 'rgb(30c48d)')
+            return 0
+    except (OSError, subprocess.SubprocessError):
+        return 1
+    return 64
+
+
+def handle_touchpad(action):
+    """Toggle internal laptop touchpad(s) cleanly in Hyprland via hl.device."""
+    if action not in ('toggle', 'on', 'off'):
+        return 64
+    env = _hypr_env()
+    try:
+        raw = subprocess.check_output(['/usr/bin/hyprctl', '-j', 'devices'], env=env,
+                                      text=True, stderr=subprocess.DEVNULL, timeout=2)
+        data = json.loads(raw)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 1
+    pads = [m['name'] for m in data.get('mice', [])
+            if isinstance(m.get('name'), str) and 'touchpad' in m['name'].lower()]
+    if not pads:
+        return 1
+    state_file = Path(env['XDG_RUNTIME_DIR']) / 'tuxintosh-touchpad.state'
+    if action == 'on':
+        enable = True
+    elif action == 'off':
+        enable = False
+    else:
+        cur = '1'
+        with contextlib.suppress(OSError):
+            cur = state_file.read_text().strip() or '1'
+        enable = (cur == '0')
+    lua_val = 'true' if enable else 'false'
+    ok = False
+    for name in pads:
+        if not re.fullmatch(r'[A-Za-z0-9_.:/\-]+', name):
+            continue
+        code = f'hl.device({{name="{name}", enabled={lua_val}}})'
+        try:
+            r = subprocess.run(['/usr/bin/hyprctl', 'eval', code], env=env,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=1.5)
+            if r.returncode == 0:
+                ok = True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if not ok:
+        return 1
+    with contextlib.suppress(OSError):
+        state_file.write_text('1\n' if enable else '0\n')
+    _hud('Touchpad: Enabled' if enable else 'Touchpad: Disabled',
+         color='rgb(30c48d)' if enable else 'rgb(ff9f43)')
+    return 0
+
+
+def handle_kbd_backlight(action):
+    """Step ASUS/laptop keyboard backlight via asusctl or systemd-logind."""
+    if action not in ('up', 'down'):
+        return 64
+    if os.access('/usr/bin/asusctl', os.X_OK):
+        try:
+            subprocess.run(['/usr/bin/asusctl', 'leds', 'next' if action == 'up' else 'prev'],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=2)
+            out = subprocess.check_output(['/usr/bin/asusctl', 'leds', 'get'],
+                                          text=True, stderr=subprocess.DEVNULL, timeout=2)
+            level = out.strip().split(':')[-1].strip() or ('Up' if action == 'up' else 'Down')
+            _hud(f'Keyboard Backlight: {level}')
+            return 0
+        except (OSError, subprocess.SubprocessError):
+            pass
+    led = Path('/sys/class/leds/asus::kbd_backlight')
+    if led.is_dir():
+        try:
+            cur = int((led / 'brightness').read_text().strip())
+            mx = int((led / 'max_brightness').read_text().strip())
+            nxt = max(0, min(mx, cur + (1 if action == 'up' else -1)))
+            r = subprocess.run(['/usr/bin/busctl', 'call', 'org.freedesktop.login1',
+                                '/org/freedesktop/login1/session/auto',
+                                'org.freedesktop.login1.Session', 'SetBrightness', 'ssu',
+                                'leds', led.name, str(nxt)],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=2)
+            if r.returncode == 0:
+                _hud(f'Keyboard Backlight: {nxt}/{mx}')
+                return 0
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    return 1
+
+
+def handle_asus(action):
+    """Handle ASUS TUF/ROG Aura, Performance Profile, and ROG Control Center keys."""
+    if action == 'profile-next' and os.access('/usr/bin/asusctl', os.X_OK):
+        try:
+            subprocess.run(['/usr/bin/asusctl', 'profile', 'next'],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=2)
+            out = subprocess.check_output(['/usr/bin/asusctl', 'profile', 'get'],
+                                          text=True, stderr=subprocess.DEVNULL, timeout=2)
+            first = out.strip().splitlines()[0] if out.strip() else 'Profile Switched'
+            _hud(first.replace('Active profile is ', 'Performance Profile: ').replace('Active profile: ', 'Performance Profile: '))
+            return 0
+        except (OSError, subprocess.SubprocessError):
+            return 1
+    if action == 'aura-next' and os.access('/usr/bin/asusctl', os.X_OK):
+        try:
+            r = subprocess.run(['/usr/bin/asusctl', 'aura', 'effect', '--next-mode'],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=2)
+            if r.returncode == 0:
+                _hud('Keyboard Aura: Next Mode')
+                return 0
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return 1
+    if action == 'rog-center' and os.access('/usr/bin/rog-control-center', os.X_OK):
+        try:
+            subprocess.Popen(['/usr/bin/rog-control-center'], env=_hypr_env(),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            _hud('Opening ROG Control Center')
+            return 0
+        except OSError:
+            return 1
+    return 64
 
 
 def main():
     os.umask(0o077)
     if os.getuid() == 0 or os.getuid() != os.geteuid():
         return 77
-    if len(sys.argv) == 3 and sys.argv[1] == 'brightness':
-        return adjust_brightness(sys.argv[2])
+    if len(sys.argv) == 3:
+        cmd, arg = sys.argv[1], sys.argv[2]
+        if cmd == 'brightness':
+            return adjust_brightness(arg)
+        if cmd == 'volume':
+            return handle_volume(arg)
+        if cmd == 'touchpad':
+            return handle_touchpad(arg)
+        if cmd == 'kbd-backlight':
+            return handle_kbd_backlight(arg)
+        if cmd == 'asus':
+            return handle_asus(arg)
     if len(sys.argv) != 2:
         return 64
     if sys.argv[1] == 'hold-display':

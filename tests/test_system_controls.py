@@ -160,5 +160,38 @@ Video
             self.assertLessEqual(len(raw), 131072)
 
 
+class TestSessionHotkeys(unittest.TestCase):
+    def test_desktop_lua_contains_asus_hotkeys(self):
+        lua = (ROOT / "session/desktop.lua").read_text()
+        for sym in (
+            "XF86AudioRaiseVolume",
+            "XF86AudioLowerVolume",
+            "XF86AudioMute",
+            "XF86AudioMicMute",
+            "XF86MonBrightnessUp",
+            "XF86MonBrightnessDown",
+            "XF86TouchpadToggle",
+            "XF86KbdBrightnessUp",
+            "XF86KbdBrightnessDown",
+            "XF86Launch1",
+            "XF86Launch3",
+            "XF86Launch4",
+            "XF86Fn_F5",
+        ):
+            self.assertIn(sym, lua)
+
+    def test_session_module_exposes_hotkey_handlers(self):
+        mod = runpy.run_path(str(ROOT / "session/session.py"))
+        for fn in (
+            "adjust_brightness",
+            "handle_volume",
+            "handle_touchpad",
+            "handle_kbd_backlight",
+            "handle_asus",
+            "is_asus_auto_brightness",
+        ):
+            self.assertIn(fn, mod)
+
+
 if __name__ == "__main__":
     unittest.main()
