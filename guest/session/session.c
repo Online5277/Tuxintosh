@@ -559,13 +559,17 @@ static void start_linux_apps(void) {
 
 // Apfelkern: register Apfelkern Disk Image Opener as the default .dmg viewer
 // when installed so double-clicking any .dmg in Finder works immediately.
-// Retries briefly in a background helper in case LaunchServices is still starting.
+// Only retries if LaunchServices itself has not initialized yet (exit 3 or 4,
+// before LSSetDefaultRoleHandlerForContentType is ever called); once the
+// handler change is requested (exit 0 or 7), stop immediately so macOS never
+// opens duplicate confirmation prompts.
 static void register_disk_opener(void) {
   static const char opener[] =
       "/Applications/Apfelkern Disk Image Opener.app/Contents/MacOS/ApfelkernDiskImageOpener";
   int pid = fork();
   if (pid != 0) return;
-  for (int attempt = 0; attempt < 4; ++attempt) {
+  sleep(3);
+  for (int attempt = 0; attempt < 3; ++attempt) {
     if (attempt > 0) sleep(5);
     int child = fork();
     if (child == 0) {
@@ -575,7 +579,9 @@ static void register_disk_opener(void) {
     }
     int status = 0;
     if (child < 0 || waitpid(child, &status, 0) != child) _exit(0);
-    if (status == 0 || (status >> 8) == 127) _exit(0);
+    int code = (status & 0x7f) == 0 ? ((status >> 8) & 0xff) : -1;
+    // Retry ONLY if LSRegisterURL failed (3) or UTType was not ready yet (4).
+    if (code != 3 && code != 4) _exit(0);
   }
   _exit(0);
 }
