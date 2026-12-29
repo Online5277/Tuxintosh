@@ -5,7 +5,7 @@ hl.config({
     decoration={rounding=0, shadow={enabled=false}, blur={enabled=false}},
     animations={enabled=false},
     xwayland={enabled=true, force_zero_scaling=true},
-    input={follow_mouse=0},
+    input={follow_mouse=0, accel_profile="flat"},
     misc={disable_autoreload=true, disable_hyprland_logo=true, disable_splash_rendering=true,
           background_color="rgb(0e1219)", enable_anr_dialog=false},
     ecosystem={no_update_news=true, no_donation_nag=true},
