@@ -7,6 +7,7 @@ import re
 import fcntl
 import os
 from pathlib import Path
+import plistlib
 import resource
 import secrets
 import shutil
@@ -307,6 +308,87 @@ def amd_gpu_performance_level(icd_path):
         for node, prev in saved:
             with contextlib.suppress(OSError):
                 node.write_text(prev + "\n", encoding="ascii")
+
+
+def ensure_applegva_video(root):
+    """Ensure /Library/GPUBundles/reims-graphics.bundle and AppleGVA's gvaForceAMDKE
+    preference exist so macOS VideoToolbox routes hardware H.264/HEVC decode & encode
+    (e.g. Discord GIFs/videos, Safari, QuickTime) to reims-graphics -> NVDEC/VA-API.
+    """
+    root = Path(root)
+    src_bundle = root / "System/Library/Extensions" / BUNDLE
+    src_bin = src_bundle / "Contents/MacOS/reims-graphics"
+    if not src_bin.is_file():
+        return False
+
+    def _sync_hardlink(src, dst):
+        dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        try:
+            st_src = src.stat()
+            if dst.is_file() and not dst.is_symlink():
+                st_dst = dst.stat()
+                if st_dst.st_dev == st_src.st_dev and st_dst.st_ino == st_src.st_ino:
+                    return
+                if st_dst.st_size == st_src.st_size and dst.read_bytes() == src.read_bytes():
+                    return
+            tmp = dst.with_name(f".{dst.name}.tmp-{os.getpid()}")
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            try:
+                os.link(src, tmp)
+            except OSError:
+                shutil.copy2(src, tmp)
+            os.replace(tmp, dst)
+        except OSError:
+            pass
+
+    gpu_bundles = root / "Library/GPUBundles"
+    dst_bundle = gpu_bundles / BUNDLE
+    for rel in (
+        "Contents/Info.plist",
+        "Contents/MacOS/reims-graphics",
+        "Contents/Resources/wire-version-3",
+        "Contents/_CodeSignature/CodeResources",
+    ):
+        s = src_bundle / rel
+        if s.is_file():
+            _sync_hardlink(s, dst_bundle / rel)
+
+    # Alias for AppleGVAHEVCEncoder (matches RgfxGateInstall.cpp linkHevcDriver).
+    hevc_exec = gpu_bundles / "AppleIntelSKLGraphicsVADriver.bundle/Contents/MacOS/AppleIntelSKLGraphicsVADriver"
+    _sync_hardlink(src_bin, hevc_exec)
+
+    # Set gvaForceAMDKE = true in both AppleGVA and GlobalPreferences plists
+    # (matches RgfxGatePrefs.cpp so sandboxed GPU/renderer/VTDecoder processes see it).
+    prefs_dir = root / "Library/Preferences"
+    prefs_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    for name in ("com.apple.AppleGVA.plist", ".GlobalPreferences.plist"):
+        p = prefs_dir / name
+        data = {}
+        fmt = plistlib.FMT_XML
+        if p.is_file():
+            try:
+                raw = p.read_bytes()
+                fmt = plistlib.FMT_BINARY if raw.startswith(b"bplist") else plistlib.FMT_XML
+                loaded = plistlib.loads(raw)
+                if isinstance(loaded, dict):
+                    data = loaded
+                else:
+                    continue
+            except Exception:
+                continue
+        if data.get("gvaForceAMDKE") is True:
+            continue
+        data["gvaForceAMDKE"] = True
+        tmp = p.with_name(f".{p.name}.tmp-{os.getpid()}")
+        try:
+            tmp.write_bytes(plistlib.dumps(data, fmt=fmt))
+            tmp.chmod(0o644)
+            os.replace(tmp, p)
+        except OSError:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+    return True
 
 
 def begin_gpu(addr, verbose, portal_dir=None, icd_path=None, lost=None):
@@ -817,6 +899,7 @@ def run_desktop(args, monitor, lock, previous):
                     raise RuntimeError("Metal driver missing from the Mac")
                 host = begin_gpu(addr, args.diagnostic, portal_dir, icd_path=icd_path, lost=gpu_lost)
                 set_process_nice(host.pid, -10)
+                ensure_applegva_video(DEFAULT_ROOT)
             except (OSError, RuntimeError) as exc:
                 note(f"{exc}. Using the original display mode.")
             else:

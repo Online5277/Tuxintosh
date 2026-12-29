@@ -548,6 +548,15 @@ void add_virtual_services() {
     v.s = s;
     return v;
   };
+  auto num = [](uint64_t x, uint32_t bits = 64) {
+    Value v;
+    v.t = Value::kNumber;
+    v.num = x;
+    v.bits = bits;
+    return v;
+  };
+  constexpr uint64_t kVideoRendererID = 0x1020004ull;
+  const gpu::VideoCapsSummary vc = intel ? gpu::video_caps() : gpu::VideoCapsSummary{};
   Node n;
   n.name = n.cls = "RgfxAccelerator";
   n.chain = {"RgfxAccelerator", "IOGPU", gpu::kServiceClass, "IOGraphicsAccelerator2",
@@ -559,14 +568,78 @@ void add_virtual_services() {
                   {"MetalPluginClassName", str("RgfxMetalDevice")}};
   if (intel) {
     // Apfelkern: intel_display::attach can publish a second display port.
-    Value ports;
-    ports.t = Value::kNumber;
-    ports.num = 1;
-    ports.bits = 32;
-    n.props.dict.emplace_back("DisplayPortCount", ports);
+    n.props.dict.emplace_back("DisplayPortCount", num(1, 32));
     n.props.dict.emplace_back("CFBundleIdentifier", str("ai.aneesiqbal.ReimsGraphics"));
+    if (vc.decodes_video) {
+      // Match reims-vgpu's RgfxAccelerator::publishVideoCodecs() so AppleGVA /
+      // VideoToolbox loads /Library/GPUBundles/reims-graphics.bundle's
+      // AVD_CreateAVDAccelerator for hardware H.264/HEVC decode & encode.
+      n.props.dict.emplace_back("IODVDBundleName", str("reims-graphics"));
+      n.props.dict.emplace_back("IOGVACodec", str("RgfxVideo"));
+      n.props.dict.emplace_back("IOVARendererID", num(kVideoRendererID, 64));
+      if (vc.encodes_h264) {
+        Value h264;
+        h264.t = Value::kDict;
+        h264.dict = {{"VTRating", num(350, 32)}, {"VTQualityRating", num(50, 32)}};
+        n.props.dict.emplace_back("IOGVAH264EncodeCapabilities", std::move(h264));
+      }
+      if (vc.hevc_decode_profile_count > 0) {
+        Value profiles;
+        profiles.t = Value::kArray;
+        Value details;
+        details.t = Value::kDict;
+        Value profile_detail;
+        profile_detail.t = Value::kDict;
+        profile_detail.dict = {{"VTMaxDecodeLevel", num(vc.hevc_decode_max_level, 32)}};
+        for (uint32_t i = 0; i < vc.hevc_decode_profile_count; ++i) {
+          profiles.arr.push_back(num(vc.hevc_decode_profiles[i], 32));
+          details.dict.emplace_back(std::to_string(vc.hevc_decode_profiles[i]), profile_detail);
+        }
+        Value caps;
+        caps.t = Value::kDict;
+        caps.dict = {{"VTSupportedProfileArray", std::move(profiles)},
+                     {"VTPerProfileDetails", std::move(details)}};
+        n.props.dict.emplace_back("IOGVAHEVCDecode", str("1"));
+        n.props.dict.emplace_back("IOGVAHEVCDecodeCapabilities", std::move(caps));
+      }
+    }
   }
+  const int rgfx_index = static_cast<int>(g_nodes.size());
   publish(std::move(n));
+  if (intel && vc.decodes_video && vc.hevc_encode_max_level > 0) {
+    // Match RgfxAccelerator::publishHevcEncoder(): plain IOService child nub
+    // named IntelAccelerator for AppleGVAHEVCEncoder without affecting Metal.
+    Node hevc_nub;
+    hevc_nub.name = "IntelAccelerator";
+    hevc_nub.cls = "IOService";
+    hevc_nub.chain = {"IOService", "IORegistryEntry", "OSObject"};
+    hevc_nub.id = ++top;
+    hevc_nub.planes = 1;
+    hevc_nub.parent = rgfx_index;
+    hevc_nub.props.t = Value::kDict;
+    Value profiles;
+    profiles.t = Value::kArray;
+    profiles.arr.push_back(num(1, 32));
+    profiles.arr.push_back(num(2, 32));
+    Value detail;
+    detail.t = Value::kDict;
+    detail.dict = {{"VTMaxEncodeLevel", num(vc.hevc_encode_max_level, 32)}};
+    Value details;
+    details.t = Value::kDict;
+    details.dict = {{"1", detail}, {"2", detail}};
+    Value caps;
+    caps.t = Value::kDict;
+    caps.dict = {{"VTSupportedProfileArray", std::move(profiles)},
+                 {"VTPerProfileDetails", std::move(details)},
+                 {"VTRating", num(350, 32)},
+                 {"VTQualityRating", num(50, 32)}};
+    hevc_nub.props.dict = {{"IOGVACodec", str("Gen9")},
+                           {"IOGVAHEVCEncode", str("2")},
+                           {"IOVARendererID", num(kVideoRendererID, 64)},
+                           {"IOGVAHEVCEncodeCapabilities", std::move(caps)}};
+    g_nodes[rgfx_index].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(hevc_nub));
+  }
 }
 
 bool conforms(const Node& n, const std::string& cls);
@@ -1216,7 +1289,10 @@ bool prop_match(const Value& props, const Value& want) {
 bool matches(int i, const Value& m) {
   const Node& n = g_nodes[i];
   // A program kept from the GPU finds no accelerator, and Metal gives it no device.
-  if (n.cls == "RgfxAccelerator" && gpu::kept_from_here()) return false;
+  if ((n.cls == "RgfxAccelerator" || (n.name == "IntelAccelerator" && n.parent >= 0 &&
+                                      g_nodes[n.parent].cls == "RgfxAccelerator")) &&
+      gpu::kept_from_here())
+    return false;
   if (const Value* v = m.get("IOProviderClass"))
     if (!conforms(n, v->s)) return false;
   if (const Value* v = m.get("IOClass"))
