@@ -50,9 +50,15 @@ class Desktop:
         # not a size limit, and affects only the volume worker.
         volume_env=os.environ.copy()
         volume_env.setdefault('GOGC','40')
+        def _volume_nice():
+            try:
+                os.setpriority(os.PRIO_PROCESS,0,4)
+            except OSError:
+                pass
         self.view=subprocess.Popen([self.bin/'linux-volume','serve','--mount',self.mount,
               '--state',metadata,'--events',self.events,*self.args],
-              env=volume_env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+              env=volume_env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+              preexec_fn=_volume_nice)
         if (not select.select([self.view.stdout],[],[],6)[0] or self.view.stdout.readline()!=b'READY\n'
                 or not os.path.ismount(self.mount) or self.view.poll() is not None):
             raise RuntimeError('Linux volume failed to attach')
