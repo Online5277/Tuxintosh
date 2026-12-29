@@ -102,6 +102,7 @@ static bool publish(int dir,const QByteArray& name,const QByteArray& bytes) {
 #include <QtWaylandCompositor/private/qwaylandsurface_p.h>
 #include <QtWaylandCompositor/private/qwaylandseat_p.h>
 #include <QtWaylandCompositor/private/qwldatadevice_p.h>
+#include <QtWaylandCompositor/private/qwldatadevicemanager_p.h>
 #include <QtWaylandCompositor/private/qwaylandxdgshell_p.h>
 struct Window {
     int id=0,container=0,sibling=0,stackRevision=0;
@@ -140,12 +141,14 @@ struct Portal : QObject {
     Activation activation;
     QWaylandOutput* output=nullptr;
     QWaylandSeat* seat=nullptr;
-    // Qt 6.4 advertises a v4 seat, so native clients that batch wheel
-    // input until wl_pointer.frame never dispatch even a complete turn.
-    // Offer v5 through the same Qt seat, respecting lower bind versions.
-    // The bundled satellite already translates v4 to v5 and also frames
-    // relative-only motion. Keep that adapter on the original Qt seat.
+    // QtWaylandCompositor (including Qt 6.12) still advertises a v4 wl_seat
+    // and a v1 wl_data_device_manager. Native Chromium/Electron clients batch
+    // wheel input until wl_pointer.frame (v5) and never scroll on v4; modern
+    // GLFW clients (e.g. kitty 0.51+) require wl_data_device_manager v3.
+    // Offer v5 wl_seat (except to xwayland-satellite, which translates v4->v5)
+    // and v3 wl_data_device_manager through the same Qt objects.
     wl_global* framedSeat=nullptr;
+    wl_global* dataMgr3=nullptr;
     static bool isSatellite(const wl_client* client){
         pid_t pid=0;
         wl_client_get_credentials(const_cast<wl_client*>(client),&pid,nullptr,nullptr);
@@ -153,11 +156,20 @@ struct Portal : QObject {
             .endsWith(QStringLiteral("/xwayland-satellite"));
     }
     static bool seatFilter(const wl_client* client,const wl_global* g,void* context){
-        if(strcmp(wl_global_get_interface(g)->name,"wl_seat"))return true;
-        return (g==static_cast<Portal*>(context)->framedSeat)!=isSatellite(client);
+        auto* portal=static_cast<Portal*>(context);
+        const char* name=wl_global_get_interface(g)->name;
+        if(!strcmp(name,"wl_seat"))
+            return (g==portal->framedSeat)!=isSatellite(client);
+        if(portal->dataMgr3 && !strcmp(name,"wl_data_device_manager"))
+            return g==portal->dataMgr3;
+        return true;
     }
     static void bindSeat(wl_client* client,void* context,uint32_t version,uint32_t id){
         QWaylandSeatPrivate::get(static_cast<Portal*>(context)->seat)->add(client,id,int(version));
+    }
+    static void bindDataMgr(wl_client* client,void* context,uint32_t version,uint32_t id){
+        auto* mgr=QWaylandCompositorPrivate::get(&static_cast<Portal*>(context)->comp)->dataDeviceManager();
+        if(mgr)mgr->add(client,id,int(version));
     }
     // Qt's pointer implementation lacks frame boundaries as well. Finish
     // the departing client's leave even when the new focus is null.
@@ -322,10 +334,10 @@ struct Portal : QObject {
             connect(n,&QSocketNotifier::activated,this,[this]{readGpu();});
         }
         seat=comp.defaultSeat();
-#if QT_VERSION < QT_VERSION_CHECK(6,5,0)
         framedSeat=wl_global_create(comp.display(),&wl_seat_interface,5,this,bindSeat);
-        if(framedSeat)wl_display_set_global_filter(comp.display(),seatFilter,this);
-#endif
+        if(QWaylandCompositorPrivate::get(&comp)->dataDeviceManager())
+            dataMgr3=wl_global_create(comp.display(),&wl_data_device_manager_interface,3,this,bindDataMgr);
+        if(framedSeat || dataMgr3)wl_display_set_global_filter(comp.display(),seatFilter,this);
         inputLogger=wl_display_add_protocol_logger(comp.display(),inputRequest,this);
         if(auto* drag=seat->drag())connect(drag,&QWaylandDrag::dragStarted,this,[this,drag]{
             dragOrigin=drag->origin();
@@ -493,9 +505,10 @@ struct Portal : QObject {
         selection.cancel();
         while(!windows.empty())remove(windows.begin()->first);
         wl_display_destroy_clients(comp.display());
-        if(framedSeat){
+        if(framedSeat || dataMgr3){
             wl_display_set_global_filter(comp.display(),nullptr,nullptr);
-            wl_global_destroy(framedSeat);
+            if(framedSeat)wl_global_destroy(framedSeat);
+            if(dataMgr3)wl_global_destroy(dataMgr3);
         }
         xkb_state_unref(state);
     }
