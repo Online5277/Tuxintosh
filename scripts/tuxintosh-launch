@@ -59,8 +59,10 @@ def nice_preexec(level):
     """Apply nice before exec() so every thread spawned by the child inherits it."""
     level = int(level)
     def _apply():
-        with contextlib.suppress(OSError, ValueError, TypeError):
+        try:
             os.setpriority(os.PRIO_PROCESS, 0, level)
+        except (OSError, ValueError, TypeError):
+            pass
     return _apply
 
 

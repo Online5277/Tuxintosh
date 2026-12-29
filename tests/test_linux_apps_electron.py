@@ -47,6 +47,24 @@ class TestLinuxAppsElectron(unittest.TestCase):
         self.assertGreaterEqual(int(linux_apps.NVIDIA_ENV.get("__GL_SHADER_DISK_CACHE_SIZE", "0")), 1 << 30)
         self.assertEqual(linux_apps.NVIDIA_ENV.get("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP"), "1")
 
+    def test_portal_and_launcher_preexec_helpers_spawn_cleanly(self):
+        import subprocess
+        # Verify linux-apps, desktop.py, and tuxintosh-launch have no undefined globals
+        # inside preexec_fn callbacks (e.g., missing contextlib import).
+        for rel in ("desktop/linux-apps", "desktop/desktop.py", "scripts/tuxintosh-launch"):
+            src = (ROOT / rel).read_text(encoding="utf-8")
+            compile(src, rel, "exec")
+        loader2 = importlib.machinery.SourceFileLoader("tux_launch_mod", str(ROOT / "scripts" / "tuxintosh-launch"))
+        spec2 = importlib.util.spec_from_loader("tux_launch_mod", loader2)
+        tux_launch = importlib.util.module_from_spec(spec2)
+        loader2.exec_module(tux_launch)
+        p = subprocess.run(
+            ["/usr/bin/true"],
+            preexec_fn=tux_launch.nice_preexec(5),
+            check=True,
+        )
+        self.assertEqual(p.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

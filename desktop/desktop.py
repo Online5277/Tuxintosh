@@ -57,8 +57,10 @@ class Desktop:
                 or not os.path.ismount(self.mount) or self.view.poll() is not None):
             raise RuntimeError('Linux volume failed to attach')
         def _idle_nice():
-            with contextlib.suppress(OSError):
+            try:
                 os.setpriority(os.PRIO_PROCESS,0,10)
+            except OSError:
+                pass
         self.indexer=subprocess.Popen(['/usr/bin/python3','-IB',self.bin/'linux-search.py',
                 '--mount',self.mount,'--state',state,'--ipc',inbox,'--home',self.home,'--events',self.events],
                 stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,preexec_fn=_idle_nice)
