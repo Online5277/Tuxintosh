@@ -744,6 +744,14 @@ int task_of_pid(int32_t pid) {
     char host[path::kMax];
     if (!path::resolve(apfelkern::disk::helper, true, host) && !access(host, X_OK))
       snprintf(path_buf, sizeof path_buf, "%s", apfelkern::disk::helper);
+  } else if (!strcmp(path_buf, "/System/Applications/Utilities/Screenshot.app/Contents/MacOS/Screenshot")) {
+    // Official Screenshot.app exits immediately when SystemUIServer is disabled;
+    // hand off to Tuxintosh Screenshot so both apps open Apple's screencapture toolbar.
+    static constexpr const char* kShotHelper =
+        "/Applications/Tuxintosh Screenshot.app/Contents/MacOS/TuxintoshScreenshot";
+    char host[path::kMax];
+    if (!path::resolve(kShotHelper, true, host) && !access(host, X_OK))
+      snprintf(path_buf, sizeof path_buf, "%s", kShotHelper);
   }
   snprintf(g_exe_path, 1024, "%s", path_buf);
 #ifdef __x86_64__

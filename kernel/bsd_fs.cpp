@@ -190,6 +190,9 @@ const Mount& mount_of(const char* guest) {
 // getattrlist and pathname lookup. See Darwin sys/mount.h for the flags.
 namespace images = apfelkern::disk;
 Mount image_mount(const images::Volume& v) {
+  if (v.usb) {
+    return {v.on, "exfat", v.from, 0x8u | 0x10u | 0x1000u, v.fsid};
+  }
   return {v.on, v.hfs ? "hfs" : "apfs", v.from,
           0x1u | 0x8u | 0x10u | 0x1000u | (v.hidden ? 0x100000u : 0u), v.fsid};
 }
@@ -1128,9 +1131,9 @@ Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32
                                   0x80000,
                               0, 0, 0xffffffffu, 0xffffffffu, 0, 0};
           if (folded_id(mnt.fsid)) caps[0] &= ~0x100u;  // CASE_SENSITIVE only
-          if (mnt.fsid == path::kLinuxFsid) {
-            // The projection has real file data and metadata sidecars, but no
-            // hard links, decmpfs, volume rename, extended ACLs or clonefile.
+          if (mnt.fsid == path::kLinuxFsid || (images::image_id(mnt.fsid) && image.usb)) {
+            // The projection and removable USB volumes have real file data,
+            // but no hard links, decmpfs, volume rename, extended ACLs or clonefile.
             // Don't ask Finder to use a forced clone for Duplicate.
             caps[0] &= ~(0x4u | 0x10000u);
             caps[1] &= ~(0x80u | 0x400u | 0x10000u);

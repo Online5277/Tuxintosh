@@ -28,7 +28,7 @@ install -m755 graphics/linux-host/bin/gpu-host build/metal/bin/gpu-host
 install -m755 graphics/bin/reims-vgpu-compile build/metal/bin/reims-vgpu-compile
 install -m755 graphics/lib/libreims_vgpu.so build/metal/lib/libreims_vgpu.so
 install -m755 build/host/fwprep audio/microphone.py build/metal/bin/
-install -m755 scripts/{pc-inventory.py,host-connectivity.py,disk-images.py} build/metal/bin/
+install -m755 scripts/{pc-inventory.py,host-connectivity.py,disk-images.py,usb_volumes.py} build/metal/bin/
 if [[ ${1:-} == --dual ]]; then
     scripts/build-dual.sh
 fi

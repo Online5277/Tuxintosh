@@ -386,17 +386,22 @@ static int psn_inspect(const u32 psn[2], int* out_pid) {
   return agent ? kPsnAgent : kPsnRegular;
 }
 
-static int pid_has_visible_normal_window(int cid, int target_pid) {
-  int list[64], n = 0;
-  if (SLSGetWindowList(cid, 0, 64, list, &n)) return 0;
-  for (int i = 0; i < n && i < 64; ++i) {
+// Check whether a frontmost UI-element / agent process owns ANY visible
+// ordered-in window at normal or elevated level (e.g. SecurityAgent password
+// dialogs, CoreServicesUIAgent alerts, Spotlight, screencaptureui, or
+// Tuxintosh Screenshot). Only negative (desktop/wallpaper) levels are ignored
+// so focus recovery never steals clicks away from password prompts or overlays.
+static int pid_has_visible_agent_window(int cid, int target_pid) {
+  int list[128], n = 0;
+  if (SLSGetWindowList(cid, 0, 128, list, &n)) return 0;
+  for (int i = 0; i < n && i < 128; ++i) {
     unsigned char on = 0;
     int level = 0, owner = 0, pid = 0;
     float alpha = 0;
     double r[4] = {0, 0, 0, 0};
     if (SLSWindowIsOrderedIn(cid, list[i], &on) || !on) continue;
     if (SLSGetWindowOwner(cid, list[i], &owner) || SLSConnectionGetPID(owner, &pid) || pid != target_pid) continue;
-    if (SLSGetWindowLevel(cid, list[i], &level) || level < 0 || level >= 24) continue;
+    if (SLSGetWindowLevel(cid, list[i], &level) || level < 0) continue;
     if (SLSGetWindowAlpha(cid, list[i], &alpha) || alpha <= 0.01f) continue;
     if (SLSGetScreenRectForWindow(cid, list[i], r) || r[2] < 32.0 || r[3] < 32.0) continue;
     return 1;
@@ -466,7 +471,7 @@ void ensure_front_application(const u32 self_psn[2], int ignore_pid) {
     }
     return;
   }
-  if (last_state == kPsnAgent && (!has_conn || !pid_has_visible_normal_window(cid, front_pid))) {
+  if (last_state == kPsnAgent && (!has_conn || !pid_has_visible_agent_window(cid, front_pid))) {
     dprintf(g_log_fd, "apfelkern-session: focus recovery (agent pid=%d front=%#x-%#x)\n", front_pid, front[0], front[1]);
     last_front[0] = last_front[1] = 0;
     last_state = kPsnRegular;
