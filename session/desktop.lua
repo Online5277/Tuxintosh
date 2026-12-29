@@ -16,6 +16,8 @@ local keys = {dont_inhibit=true, allow_input_capture=true, submap_universal=true
 hl.bind("CTRL + ALT + Escape", hl.dsp.exec_cmd(control .. "emergency"), keys)
 hl.bind("CTRL + ALT + Delete", hl.dsp.exec_cmd(control .. "session"), keys)
 hl.bind("CTRL + ALT + Home", hl.dsp.exec_cmd(control .. "outputs"), keys)
+hl.bind("CTRL + ALT + T", hl.dsp.exec_cmd("sh -c 'command -v kitty >/dev/null && exec kitty || exec konsole'"), keys)
+hl.bind("CTRL + ALT + A", hl.dsp.exec_cmd("antigravity"), keys)
 hl.on("hyprland.start", function()
     hl.exec_cmd(control .. "ready")
 end)
