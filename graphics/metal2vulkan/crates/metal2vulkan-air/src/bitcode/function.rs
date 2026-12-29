@@ -1139,9 +1139,7 @@ impl FnDecoder {
                 let opty = bc_ty(s, cx, r.next(s)?)?;
                 let count = self.absolute(s, cx, r.next(s)?, opty)?;
                 let rec = r.next(s)?;
-                if rec & (ALLOCA_INALLOCA | ALLOCA_SWIFTERROR) != 0
-                    || rec & ALLOCA_EXPLICIT_TYPE == 0
-                {
+                if rec & (ALLOCA_INALLOCA | ALLOCA_SWIFTERROR) != 0 {
                     return Err(s.unsupported(Feature::Instruction { code }));
                 }
                 let upper = rec >> ALLOCA_ALIGN_UPPER_SHIFT;
@@ -1149,16 +1147,44 @@ impl FnDecoder {
                     return Err(bad());
                 }
                 let align = align((rec & ALLOCA_ALIGN_LOWER) | (upper << 5)).ok_or_else(bad)?;
-                let ty = bc_ty(s, cx, ty_raw)?;
-                let raw_space = match r.opt() {
-                    Some(sp) => u32::try_from(sp).map_err(|_| bad())?,
-                    None => cx.alloca_space,
+                let (ty, ptr, tid) = if rec & ALLOCA_EXPLICIT_TYPE != 0 {
+                    let ty = bc_ty(s, cx, ty_raw)?;
+                    let raw_space = match r.opt() {
+                        Some(sp) => u32::try_from(sp).map_err(|_| bad())?,
+                        None => cx.alloca_space,
+                    };
+                    let space = AddrSpace::from_raw(raw_space)
+                        .map_err(|u| s.unsupported(u.feature))?;
+                    let ptr = self.intern(cx, Type::Ptr { space }, m)?;
+                    // `getVirtualTypeID(AI->getType(), TyID)`.
+                    let ty_id = u32::try_from(ty_raw).map_err(|_| bad())?;
+                    let tid = cx.type_ids.id(cx.bc_types, ptr, &[ty_id], m)?;
+                    (ty, ptr, tid)
+                } else {
+                    // Pre-3.8 typed-pointer alloca spelling (used by older Apple AIR shaders,
+                    // e.g. Roblox): `ty_raw` is the result pointer type whose contained pointee
+                    // type is the allocated element type (`BitcodeReader.cpp`).
+                    let ptr = bc_ty(s, cx, ty_raw)?;
+                    let ptr_space = match cx.types.get(ptr) {
+                        Some(Type::Ptr { space }) => *space,
+                        _ => return Err(bad()),
+                    };
+                    if let Some(sp) = r.opt() {
+                        let raw_space = u32::try_from(sp).map_err(|_| bad())?;
+                        let space = AddrSpace::from_raw(raw_space)
+                            .map_err(|u| s.unsupported(u.feature))?;
+                        if space != ptr_space {
+                            return Err(bad());
+                        }
+                    }
+                    let tid = u32::try_from(ty_raw).map_err(|_| bad())?;
+                    let elem_tid = Self::contained(cx, tid, 0);
+                    let ty = cx
+                        .type_ids
+                        .ty(cx.bc_types, elem_tid)
+                        .ok_or_else(|| s.err(BitcodeError::BadType))?;
+                    (ty, ptr, tid)
                 };
-                let space = AddrSpace::from_raw(raw_space).map_err(|u| s.unsupported(u.feature))?;
-                let ptr = self.intern(cx, Type::Ptr { space }, m)?;
-                // `getVirtualTypeID(AI->getType(), TyID)`.
-                let ty_id = u32::try_from(ty_raw).map_err(|_| bad())?;
-                let tid = cx.type_ids.id(cx.bc_types, ptr, &[ty_id], m)?;
                 let kind = InstKind::Alloca { ty, count, align };
                 self.push(s, cx, code, (ptr, tid), kind, m)
             }
