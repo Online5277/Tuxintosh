@@ -131,7 +131,7 @@ GPU_EXCLUDE = ("WallpaperAgent", "WallpaperAerialsExtension",
 # with TUX_SETTINGS_METAL=1).
 SETTINGS_GPU_EXCLUDE = ("/System/Applications/System Settings.app/",
                         "/System/Library/ExtensionKit/Extensions/")
-SURFACE_MB = 1024
+SURFACE_MB = 4096
 
 def note(msg):
     # An interrupted launcher may no longer have a live output pipe.

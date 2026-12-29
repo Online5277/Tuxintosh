@@ -17,7 +17,7 @@ static int usage(int status) {
 }
 
 int main(int argc, char** argv) {
-  uint64_t surface_ram_mib = 1024;
+  uint64_t surface_ram_mib = 4096;
   int arg = 1;
   for (; arg < argc && argv[arg][0] == '-'; ++arg) {
     const char* flag = argv[arg];
