@@ -737,6 +737,12 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
         hasPending=NO;
         pendingPixels=nil;
     }
+    if(renderQueue) {
+        // Wait for any in-flight Metal frame on renderQueue to finish before
+        // ordering out/closing the NSWindow so a late presentDrawable: can
+        // never leave a ghost surface artifact on WindowServer/Dock.
+        dispatch_sync(renderQueue, ^{});
+    }
 }
 // Direct GPU frame tokens are single-use. On a failed command, ask the
 // compositor to publish a fresh token once. A later successful frame rearms
@@ -857,6 +863,9 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
             if(frames<2)[drawable addPresentedHandler:^(id<MTLDrawable> d) {
                 fprintf(stderr,"drawable presented=%.4f\n",d.presentedTime);
             }];
+            BOOL cancelled=NO;
+            @synchronized(self){cancelled=invalidated;}
+            if(cancelled)continue;
             [cmd presentDrawable:drawable];
             [cmd commit];
             [cmd waitUntilCompleted];
@@ -1046,7 +1055,8 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
             if(view && view.session!=session){
                 [view invalidate];
                 if(view.subsurface)[view removeFromSuperview];
-                view.shell.delegate=nil;[view.shell.parentWindow removeChildWindow:view.shell];[view.shell close];view.shell=nil;
+                view.shell.delegate=nil;[view.shell.parentWindow removeChildWindow:view.shell];
+                [view.shell orderOut:nil];[view.shell close];view.shell=nil;
                 [windows removeObjectForKey:identifier];view=nil;
             }
             Surface *parent=windows[d[@"parent"]];
@@ -1082,7 +1092,8 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
             Surface *view=windows[k];
             [view invalidate];
             if(view.subsurface)[view removeFromSuperview];
-            view.shell.delegate=nil;[view.shell.parentWindow removeChildWindow:view.shell];[view.shell close];view.shell=nil;
+            view.shell.delegate=nil;[view.shell.parentWindow removeChildWindow:view.shell];
+            [view.shell orderOut:nil];[view.shell close];view.shell=nil;
             [windows removeObjectForKey:k];
         }
         // A read-only bridge can request foreground without stealing focus every

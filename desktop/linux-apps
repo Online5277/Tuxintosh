@@ -105,7 +105,7 @@ CHROMIUM_TOKENS = {
     "brave", "chromium", "chrome", "google-chrome", "electron", "vivaldi", "opera",
     "msedge", "edge", "discord", "discordapp", "slack", "spotify", "obsidian",
     "notion", "postman", "vscode", "code", "codium", "vscodium", "teams",
-    "element", "signal", "whatsapp", "figma", "nwjs",
+    "element", "signal", "whatsapp", "figma", "nwjs", "antigravity",
 }
 REMOVE_ENV = (
     "DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "WAYLAND_DEBUG", "WAYLAND_DISPLAY",
@@ -944,6 +944,14 @@ def looks_chromium(app, argv):
         return True
     if any(word in base for word in ("chrom", "brave", "electron", "vivaldi", "opera", "msedge")):
         return True
+    if argv:
+        resolved = shutil.which(argv[0]) or argv[0]
+        try:
+            exe_dir = Path(resolved).resolve().parent
+            if (exe_dir / "resources" / "app.asar").is_file() or (exe_dir / "chrome-sandbox").is_file():
+                return True
+        except OSError:
+            pass
     return False
 
 
