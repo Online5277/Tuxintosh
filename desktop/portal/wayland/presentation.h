@@ -89,6 +89,10 @@ public:
         global = wl_global_create(display, &wp_presentation_interface, 2, this, bind);
     }
 
+    void setRefresh(uint32_t periodNs) {
+        refreshNs = periodNs ? periodNs : 16666667u;
+    }
+
     void commit(wl_resource* surfaceRes) {
         if (entries.empty()) return;
         timespec now{};

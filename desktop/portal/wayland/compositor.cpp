@@ -329,6 +329,7 @@ struct Portal : QObject {
     QTimer tick;
     int frameClock=-1;
     QSocketNotifier* frameNotifier=nullptr;
+    uint64_t pumpTick=0;
     xkb_state* state=nullptr;
     Portal(int b,int in,QSize wh,QSize screen,int hz):bridge(b),input(in),target(wh) {
         comp.setSocketName("apfelkern-0");
@@ -456,13 +457,29 @@ struct Portal : QObject {
             });
         }
         const long period=(1000000000L+hz/2)/hz;
+        const uint64_t bgStride=std::max<uint64_t>(1,static_cast<uint64_t>((hz+30)/60));
         presentation.setup(comp.display(),output,static_cast<uint32_t>(period));
         // The interval in milliseconds (e.g. 14 for 72 Hz) drifts from the
         // advertised output rate. A periodic monotonic timer keeps its phase
         // through ordinary scheduling jitter, without a polling loop.
-        const auto pump=[this]{
+        const auto pump=[this,period,bgStride]{
             if(stopping){QCoreApplication::exit(stopping==2?70:0);return;}
+            ++pumpTick;
             readEvents();readInput();pointer.tick();
+            bool hasUnpublished=false;
+            for(const auto& [id,w]:windows){if(!w.published){hasUnpublished=true;break;}}
+            // Active (focused, hovered, dragging, captured, or mapping) apps run at
+            // full native refresh rate (e.g. 160-165 Hz). Unfocused, unhovered background
+            // apps pace cleanly to ~55-60 Hz so background animations/visualizers don't
+            // saturate gpu-host or WindowServer behind the foreground app.
+            const bool active=keyboard!=0 || mouse!=0 || !buttons.empty() ||
+                              dragOrigin!=nullptr || pointer.captured() ||
+                              hasUnpublished || pumpTick<60;
+            presentation.setRefresh(static_cast<uint32_t>(active ? period : period*bgStride));
+            if(!active && (pumpTick%bgStride)!=0){
+                wl_display_flush_clients(comp.display());
+                return;
+            }
             output->frameStarted();
             for(auto& [id,w]:windows){
                 const auto sent=w.sent;

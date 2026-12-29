@@ -2105,11 +2105,15 @@ class Manager:
         display_log = self._open_log(f"{app_id}-display.log")
         inst.logs["broker"] = str(self.logs_dir / f"{app_id}-broker.log")
         inst.logs["display"] = str(self.logs_dir / f"{app_id}-display.log")
+        def _portal_nice():
+            with contextlib.suppress(OSError):
+                os.setpriority(os.PRIO_PROCESS, 0, -4)
         try:
             broker = subprocess.Popen(
                 [str(PORTAL / "linux-portal-broker")], stdin=subprocess.DEVNULL,
                 stdout=broker_log, stderr=subprocess.STDOUT, env=comp_env,
-                cwd=str(self.package), start_new_session=True, close_fds=True)
+                cwd=str(self.package), start_new_session=True, close_fds=True,
+                preexec_fn=_portal_nice)
         except OSError as exc:
             broker_log.close(); display_log.close()
             self._fail(inst, f"Could not start the GPU portal service: {exc}")
@@ -2138,7 +2142,8 @@ class Manager:
             compositor = subprocess.Popen(
                 [str(PORTAL / "apfelkern-wayland"), str(portal)], stdin=subprocess.DEVNULL,
                 stdout=display_log, stderr=subprocess.STDOUT, env=comp_env,
-                cwd=str(self.package), start_new_session=True, close_fds=True)
+                cwd=str(self.package), start_new_session=True, close_fds=True,
+                preexec_fn=_portal_nice)
         except OSError as exc:
             display_log.close()
             self._fail(inst, f"Could not start the Wayland display: {exc}")

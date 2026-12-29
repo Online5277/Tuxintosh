@@ -34,12 +34,34 @@ ICD = NVIDIA_ICD
 
 
 def set_process_nice(pid, level):
-    """Best-effort nice adjustment (respects RLIMIT_NICE without requiring sudo)."""
+    """Best-effort process-wide nice adjustment across all live threads."""
+    pid = int(pid)
+    level = int(level)
+    tids = set()
     try:
-        os.setpriority(os.PRIO_PROCESS, int(pid), int(level))
-        return True
+        for entry in Path(f"/proc/{pid}/task").iterdir():
+            if entry.name.isdigit():
+                tids.add(int(entry.name))
     except OSError:
-        return False
+        pass
+    tids.add(pid)
+    ok = False
+    for tid in tids:
+        try:
+            os.setpriority(os.PRIO_PROCESS, tid, level)
+            ok = True
+        except (OSError, ValueError, TypeError):
+            pass
+    return ok
+
+
+def nice_preexec(level):
+    """Apply nice before exec() so every thread spawned by the child inherits it."""
+    level = int(level)
+    def _apply():
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            os.setpriority(os.PRIO_PROCESS, 0, level)
+    return _apply
 
 
 def set_nvidia_powermizer(mode):
@@ -183,7 +205,8 @@ class SpeakerClient:
         while not self.done.is_set():
             start = time.monotonic()
             try:
-                self.process = subprocess.Popen(self.command, stdin=subprocess.DEVNULL)
+                self.process = subprocess.Popen(
+                    self.command, stdin=subprocess.DEVNULL, preexec_fn=nice_preexec(-8))
                 set_process_nice(self.process.pid, -8)
                 while not self.done.wait(1):
                     if self.process.poll() is not None:
@@ -307,7 +330,8 @@ def begin_gpu(addr, verbose, portal_dir=None, icd_path=None, lost=None):
     # before starting the portal, volumes, audio and network helpers.
     with gpu_page_policy():
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, env=env, cwd=home)
+                                stderr=subprocess.STDOUT, env=env, cwd=home,
+                                preexec_fn=nice_preexec(-6))
     ready = threading.Event()
     threading.Thread(target=log_host, args=(proc.stdout, ready, log, addr, lost), daemon=True).start()
     try:
@@ -974,7 +998,7 @@ def run_desktop(args, monitor, lock, previous):
             except (OSError, ValueError) as exc:
                 note(f"Apple shortcuts and extended clipboard unavailable: {exc}")
         shell_log = STATE / "shell.log"
-        window = subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE)
+        window = subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE, preexec_fn=nice_preexec(-4))
         set_process_nice(window.pid, -4)
         threading.Thread(target=tee_shell_log, args=(window.stderr, shell_log), daemon=True).start()
         window_fd = os.pidfd_open(window.pid)

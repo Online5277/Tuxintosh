@@ -279,7 +279,8 @@ static NSSize logicalSize(NSDictionary *d){
     CAMetalLayer *metal;
     NSSize extent,lastLogical;
     NSRect crop;
-    BOOL forceOpaque,passThrough;
+    BOOL forceOpaque,passThrough,opaqueBundle,hasLastMove;
+    int lastMoveX,lastMoveY;
     NSInteger stackRevision;
     NSUInteger frames;
     uint32_t failedToken;
@@ -299,6 +300,7 @@ static NSSize logicalSize(NSDictionary *d){
 @property(nonatomic) long long sequence;
 @property(nonatomic) BOOL popup,clientFrame,subsurface,awaitingParent;
 @property(nonatomic,strong) NSData *lastMetadata;
+@property(nonatomic,strong) NSDictionary *lastApplied;
 @property(nonatomic) BOOL metadataPresented;
 - (void)apply:(NSDictionary *)d parent:(Surface *)owner;
 @property(nonatomic,strong) NSWindow *shell;
@@ -424,13 +426,19 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
         NSTrackingMouseEnteredAndExited|NSTrackingActiveInActiveApp|NSTrackingMouseMoved owner:self userInfo:nil];
     [self addTrackingArea:tracking];
 }
-- (void)mouseEntered:(NSEvent *)e {[self mouseMoved:e];}
-- (void)mouseExited:(NSEvent *)e {(void)e;input(_key,"leave");}
+- (void)mouseEntered:(NSEvent *)e {hasLastMove=NO;[self mouseMoved:e];}
+- (void)mouseExited:(NSEvent *)e {(void)e;hasLastMove=NO;input(_key,"leave");}
 - (void)rightMouseDown:(NSEvent *)e {[self button:e down:1];}
 - (void)rightMouseUp:(NSEvent *)e {[self button:e down:0];}
 - (void)otherMouseDown:(NSEvent *)e {[self button:e down:1];}
 - (void)otherMouseUp:(NSEvent *)e {[self button:e down:0];}
-- (void)mouseMoved:(NSEvent *)e {NSPoint p=[self point:e];input(_key,"move %d %d",(int)p.x,(int)p.y);}
+- (void)mouseMoved:(NSEvent *)e {
+    NSPoint p=[self point:e];
+    int mx=(int)p.x,my=(int)p.y;
+    if(hasLastMove && mx==lastMoveX && my==lastMoveY)return;
+    lastMoveX=mx;lastMoveY=my;hasLastMove=YES;
+    input(_key,"move %d %d",mx,my);
+}
 - (void)mouseDragged:(NSEvent *)e {
     if(resizeEdges && !(NSEvent.pressedMouseButtons&1)){resizeEdges=0;downEvent=nil;}
     if(!resizeEdges){[self mouseMoved:e];return;}
@@ -472,7 +480,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
 }
 - (void)windowDidResignKey:(NSNotification *)n {
     if(clipTarget==_key)endCopy();
-    (void)n;memset(mods,0,sizeof mods);downEvent=nil;resizeEdges=0;input(_key,"focus 0");
+    (void)n;memset(mods,0,sizeof mods);downEvent=nil;resizeEdges=0;hasLastMove=NO;input(_key,"focus 0");
 }
 - (void)publishMode:(const char *)kind value:(BOOL)value {
     if(mode.revision)input(_key,"%s %d %d",kind,!!value,mode.revision);
@@ -600,12 +608,13 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
 }
 - (void)open:(NSSize)size index:(int)index {
     extent=size;lastLogical=size;
+    opaqueBundle=[[NSBundle.mainBundle objectForInfoDictionaryKey:@"ApfelkernOpaqueSurface"] boolValue];
     dispatch_queue_attr_t attr=dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0);
     renderQueue=dispatch_queue_create("org.tuxintosh.surface.render",attr);
     inflight=dispatch_semaphore_create(3);
     ringSlot=0;
     metal=[CAMetalLayer layer];metal.device=gpu;metal.pixelFormat=MTLPixelFormatBGRA8Unorm;
-    metal.framebufferOnly=NO;metal.opaque=NO;metal.contentsScale=1;metal.drawableSize=size;
+    metal.framebufferOnly=(pipeline!=nil);metal.opaque=NO;metal.contentsScale=1;metal.drawableSize=size;
     metal.displaySyncEnabled=NO;metal.maximumDrawableCount=3;
     if([metal respondsToSelector:@selector(setAllowsNextDrawableTimeout:)])
         metal.allowsNextDrawableTimeout=NO;
@@ -659,8 +668,9 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     fprintf(stderr,"mapped id=%u %.0fx%.0f\n",_key,size.width,size.height);
 }
 - (void)apply:(NSDictionary *)d parent:(Surface *)owner {
-    forceOpaque=[d[@"opaque"] boolValue] || (!_popup && !_subsurface &&
-        [[NSBundle.mainBundle objectForInfoDictionaryKey:@"ApfelkernOpaqueSurface"] boolValue]);
+    forceOpaque=[d[@"opaque"] boolValue] || (!_popup && !_subsurface && opaqueBundle);
+    BOOL layerOpaque=forceOpaque && blur==0 && !_popup && !_clientFrame;
+    if(metal.opaque!=layerOpaque)metal.opaque=layerOpaque;
     CGFloat scale=MAX(1,[d[@"scale"] integerValue]);
     crop=NSMakeRect([d[@"source_x"] doubleValue]*scale,[d[@"source_y"] doubleValue]*scale,
                     [d[@"source_width"] doubleValue]*scale,[d[@"source_height"] doubleValue]*scale);
@@ -927,13 +937,23 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     return YES;
 }
 @end
+static BOOL sameStructuralMeta(NSDictionary *a, NSDictionary *b) {
+    if(!a || !b || a.count!=b.count)return NO;
+    for(NSString *k in a){
+        if([k isEqualToString:@"seq"])continue;
+        id va=a[k],vb=b[k];
+        if(va!=vb && ![va isEqual:vb])return NO;
+    }
+    return YES;
+}
 @interface Host : NSObject <NSApplicationDelegate> {
     NSMutableDictionary<NSNumber *, Surface *> *windows;
     NSTimer *timer;
     dispatch_source_t changes;
     BOOL scanning, notified, retry;
     struct timespec lastChange;
-    double nextWatch, nextScan;
+    ino_t singleWinIno;
+    double nextWatch, nextScan, nextPasteboard, nextFullDir;
     NSWindow *splash;
     BOOL mapped, failed, linuxExited;
     NSData *lastRaise;
@@ -1003,12 +1023,14 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     return candidate;
 }
 - (void)scan:(NSTimer *)sender {
+    double monoNow=CACurrentMediaTime();
     if(clipRead>=0){
         Surface *owner=windows[@(clipTarget)];
         pollCopy(NSApp.active && owner.shell.keyWindow?owner.key:0);
     }
     pollSyncCopy();
-    if(NSApp.active && windows.count){
+    if(NSApp.active && windows.count && monoNow>=nextPasteboard){
+        nextPasteboard=monoNow+0.05;
         for(Surface *v in windows.allValues){
             if(!v.popup && !v.subsurface && v.shell.keyWindow){
                 syncPasteboardToSurface(v.key,v.shell,NO);
@@ -1022,21 +1044,67 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     if(notified && windows.count){
         struct stat st;
         if(!stat(root.fileSystemRepresentation,&st)){
-            double now=CACurrentMediaTime();
-            if(sender && !retry && now<nextScan &&
+            if(sender && !retry && monoNow<nextScan &&
                st.st_mtimespec.tv_sec==lastChange.tv_sec &&
-               st.st_mtimespec.tv_nsec==lastChange.tv_nsec)return;
+               st.st_mtimespec.tv_nsec==lastChange.tv_nsec){
+                if(timer)timer.fireDate=[NSDate dateWithTimeIntervalSinceNow:0.05];
+                return;
+            }
+            // Fast path for the common case: a single mapped DMA toplevel
+            // updating win-N.json at 160 Hz with no popups added/removed.
+            if(windows.count==1 && !retry && monoNow<nextFullDir){
+                Surface *only=windows.allValues.firstObject;
+                if(only && !only.popup && !only.subsurface && !only.awaitingParent){
+                    NSString *file=[NSString stringWithFormat:@"win-%u.json",only.key];
+                    NSString *path=[root stringByAppendingPathComponent:file];
+                    struct stat wst;
+                    if(!stat(path.fileSystemRepresentation,&wst) &&
+                       wst.st_mtimespec.tv_sec==st.st_mtimespec.tv_sec &&
+                       wst.st_mtimespec.tv_nsec==st.st_mtimespec.tv_nsec){
+                        if(wst.st_ino==singleWinIno && only.metadataPresented){
+                            lastChange=st.st_mtimespec;
+                            return;
+                        }
+                        NSData *json=load(path,16384);
+                        if(json){
+                            NSDictionary *d=[NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
+                            if([d isKindOfClass:NSDictionary.class] && [d[@"id"] unsignedIntValue]==only.key &&
+                               [d[@"transport"] isEqual:@"dma"] && [d[@"session"] unsignedIntValue]==only.session){
+                                int w=[d[@"width"] intValue],h=[d[@"height"] intValue];
+                                long long seq=[d[@"seq"] longLongValue];
+                                if(w>=1 && h>=1 && w<=4096 && h<=4096 && seq>only.sequence && seq<=UINT32_MAX){
+                                    if(!sameStructuralMeta(d,only.lastApplied)){
+                                        [only apply:d parent:nil];
+                                        only.lastApplied=d;
+                                    }
+                                    only.lastMetadata=json;
+                                    if([only present:nil size:NSMakeSize(w,h) dmaSequence:(uint32_t)seq]){
+                                        only.sequence=seq;
+                                        only.metadataPresented=YES;
+                                        singleWinIno=wst.st_ino;
+                                        lastChange=st.st_mtimespec;
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             lastChange=st.st_mtimespec;
-            nextScan=now+0.25;
+            nextScan=monoNow+0.25;
+            nextFullDir=monoNow+0.10;
         }
     }
     retry=NO;
-    NSData *error=load([root stringByAppendingPathComponent:@"error"],8192);
-    if(error && !windows.count && !sessionWindows) {
-        NSString *message=[[NSString alloc] initWithData:error encoding:NSUTF8StringEncoding];
-        if(!message)message=@"The Linux application could not start.";
-        [self fail:message];
-        return;
+    if(!windows.count && !sessionWindows){
+        NSData *error=load([root stringByAppendingPathComponent:@"error"],8192);
+        if(error){
+            NSString *message=[[NSString alloc] initWithData:error encoding:NSUTF8StringEncoding];
+            if(!message)message=@"The Linux application could not start.";
+            [self fail:message];
+            return;
+        }
     }
     NSArray *files=[[NSFileManager defaultManager] contentsOfDirectoryAtPath:root error:nil];
     if(!files){
@@ -1087,9 +1155,11 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
             Surface *parent=windows[d[@"parent"]];
             if(parent.session!=session)parent=nil;
             if(([d[@"popup"] boolValue] || [d[@"subsurface"] boolValue]) && !parent){retry=YES;continue;}
-            if(view && (![json isEqualToData:view.lastMetadata] || (view.subsurface && view.superview!=parent)
+            if(view && (!sameStructuralMeta(d,view.lastApplied) || (view.subsurface && view.superview!=parent)
               || (!view.subsurface && view.shell.parentWindow!=parent.shell))){
-                [view apply:d parent:parent];view.lastMetadata=json;view.metadataPresented=(seq==view.sequence);
+                [view apply:d parent:parent];view.lastApplied=d;view.lastMetadata=json;view.metadataPresented=(seq==view.sequence);
+            }else if(view){
+                view.lastMetadata=json;
             }
             if(seq<=view.sequence)continue;
             NSSize size=NSMakeSize(w,h);
@@ -1106,7 +1176,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
                 if(timer && windows.count==1)
                     timer.fireDate=[NSDate dateWithTimeIntervalSinceNow:1./displayRefreshRate()];
                 [view open:logicalSize(d) index:(int)windows.count-1];
-                [view apply:d parent:parent];view.lastMetadata=json;
+                [view apply:d parent:parent];view.lastApplied=d;view.lastMetadata=json;
                 mapped=YES;emptySince=0;
             }
             if([view present:pixels size:size dmaSequence:(dma?(uint32_t)seq:0)]){
