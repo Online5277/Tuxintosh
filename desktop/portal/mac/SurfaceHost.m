@@ -266,8 +266,10 @@ static NSSize logicalSize(NSDictionary *d){
 @interface Surface : NSView <NSWindowDelegate> {
     BOOL mods[128];
     dispatch_queue_t renderQueue;
-    id<MTLBuffer> staging;
-    id<MTLTexture> source;
+    dispatch_semaphore_t inflight;
+    id<MTLBuffer> staging[3];
+    id<MTLTexture> source[3];
+    NSUInteger ringSlot;
     BOOL renderScheduled,invalidated,hasPending;
     NSData *pendingPixels;
     NSSize pendingSize;
@@ -600,6 +602,8 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     extent=size;lastLogical=size;
     dispatch_queue_attr_t attr=dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0);
     renderQueue=dispatch_queue_create("org.tuxintosh.surface.render",attr);
+    inflight=dispatch_semaphore_create(3);
+    ringSlot=0;
     metal=[CAMetalLayer layer];metal.device=gpu;metal.pixelFormat=MTLPixelFormatBGRA8Unorm;
     metal.framebufferOnly=NO;metal.opaque=NO;metal.contentsScale=1;metal.drawableSize=size;
     metal.displaySyncEnabled=NO;metal.maximumDrawableCount=3;
@@ -737,10 +741,12 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
         hasPending=NO;
         pendingPixels=nil;
     }
-    if(renderQueue) {
-        // Wait for any in-flight Metal frame on renderQueue to finish before
-        // ordering out/closing the NSWindow so a late presentDrawable: can
-        // never leave a ghost surface artifact on WindowServer/Dock.
+    if(renderQueue && !_popup) {
+        // Wait for any in-flight Metal encode on renderQueue to finish before
+        // ordering out/closing a main toplevel NSWindow so a late presentDrawable:
+        // can never leave a ghost surface artifact on WindowServer/Dock. Transient
+        // hover tooltips (_popup) skip the main-thread sync so rapid hover churn
+        // never stalls AppKit event delivery.
         dispatch_sync(renderQueue, ^{});
     }
 }
@@ -796,15 +802,6 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
                 metal.drawableSize=size;
                 [CATransaction commit];
             }
-            if(!token) {
-                if(!staging || staging.length<row*h)
-                    staging=[gpu newBufferWithLength:row*h options:MTLResourceStorageModeShared];
-                if(!staging.contents)continue;
-                void *dst=staging.contents;
-                const void *src=pixels.bytes;
-                if(row==4*w)memcpy(dst,src,row*h);
-                else for(NSUInteger y=0;y<h;y++)memcpy((char*)dst+y*row,(const char*)src+y*4*w,4*w);
-            }
             // Acquire a drawable off the main thread without ever blocking AppKit.
             // If all 3 drawables are briefly held by WindowServer, back off 1ms and
             // yield immediately if a newer frame supersedes this one.
@@ -823,6 +820,29 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
                 if(!frames)fprintf(stderr,"missing or mismatched drawable\n");
                 continue;
             }
+            // Wait for one of the 3 async triple-buffered slots without ever
+            // stalling on [cmd waitUntilCompleted], aborting promptly on teardown.
+            BOOL slotAcquired=NO;
+            while(!slotAcquired){
+                if(dispatch_semaphore_wait(inflight,dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_MSEC))==0){
+                    slotAcquired=YES;
+                    break;
+                }
+                BOOL stop=NO;
+                @synchronized(self){stop=invalidated;}
+                if(stop)break;
+            }
+            if(!slotAcquired)continue;
+            NSUInteger slot=(ringSlot++)%3;
+            if(!token) {
+                if(!staging[slot] || staging[slot].length<row*h)
+                    staging[slot]=[gpu newBufferWithLength:row*h options:MTLResourceStorageModeShared];
+                if(!staging[slot].contents){dispatch_semaphore_signal(inflight);continue;}
+                void *dst=staging[slot].contents;
+                const void *src=pixels.bytes;
+                if(row==4*w)memcpy(dst,src,row*h);
+                else for(NSUInteger y=0;y<h;y++)memcpy((char*)dst+y*row,(const char*)src+y*4*w,4*w);
+            }
             BOOL full=(frameCrop.size.width<=0 || frameCrop.size.height<=0 ||
                       NSEqualRects(frameCrop,NSMakeRect(0,0,w,h)));
             BOOL sample=pipeline && (token || frameOpaque || !full);
@@ -831,46 +851,51 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
             // a Vulkan staging copy for the portal layer to intercept. Requesting 2 mip levels
             // keeps source as a two-copy optimal VkImage so level-0 markers always reach the layer.
             NSUInteger wantMips=(token && gpu.hasUnifiedMemory) ? 2 : 1;
-            if((sample||token) && (source.width!=w || source.height!=h || source.mipmapLevelCount!=wantMips)) {
+            if((sample||token) && (source[slot].width!=w || source[slot].height!=h || source[slot].mipmapLevelCount!=wantMips)) {
                 MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
                 desc.mipmapLevelCount=wantMips;
                 desc.storageMode=MTLStorageModeManaged;desc.usage=MTLTextureUsageShaderRead;
-                source=[gpu newTextureWithDescriptor:desc];
+                source[slot]=[gpu newTextureWithDescriptor:desc];
             }
-            if(sample && !source)continue;
+            if((sample || token) && !source[slot]){dispatch_semaphore_signal(inflight);continue;}
             id<MTLCommandBuffer> cmd=[queue commandBuffer];
-            if(!cmd)continue;
+            if(!cmd){dispatch_semaphore_signal(inflight);continue;}
             if(token) {
-                if(!source)continue;
                 uint32_t pid=portalID,x=(uint32_t)w,y=(uint32_t)h;
                 // The private GPU service replaces this control message with a copy
                 // from a shared GPU allocation. No Linux frame pixels pass through AppKit.
                 uint32_t msg[16]={0x50464b41,0x324c5452,0x524b524d,2,pid,token,x,y,~pid,~token,~x,~y,
                            0xbfb32ca1,0x90d91277,_session,_key};
-                [source replaceRegion:MTLRegionMake2D(0,0,16,1) mipmapLevel:0 withBytes:msg bytesPerRow:sizeof msg];
+                [source[slot] replaceRegion:MTLRegionMake2D(0,0,16,1) mipmapLevel:0 withBytes:msg bytesPerRow:sizeof msg];
                 if(frames<3)fprintf(stderr,"gpu texture app=%u seq=%u\n",pid,token);
                 if(!pipeline) {
                     id<MTLBlitCommandEncoder> fallback=[cmd blitCommandEncoder];
-                    [fallback copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(w,h,1) toTexture:target destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+                    [fallback copyFromTexture:source[slot] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(w,h,1) toTexture:target destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
                     [fallback endEncoding];
                 }
             } else {
                 id<MTLBlitCommandEncoder> enc=[cmd blitCommandEncoder];
-                [enc copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:row*h sourceSize:MTLSizeMake(w,h,1) toTexture:(sample ? source : target) destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+                [enc copyFromBuffer:staging[slot] sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:row*h sourceSize:MTLSizeMake(w,h,1) toTexture:(sample ? source[slot] : target) destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
                 [enc endEncoding];
             }
-            if(sample)drawSurface(cmd,source,target,frameOpaque,frameCrop);
+            if(sample)drawSurface(cmd,source[slot],target,frameOpaque,frameCrop);
             if(frames<2)[drawable addPresentedHandler:^(id<MTLDrawable> d) {
                 fprintf(stderr,"drawable presented=%.4f\n",d.presentedTime);
             }];
             BOOL cancelled=NO;
             @synchronized(self){cancelled=invalidated;}
-            if(cancelled)continue;
+            if(cancelled){dispatch_semaphore_signal(inflight);continue;}
+            dispatch_semaphore_t sem=inflight;
+            __weak Surface *weakSelf=self;
+            unsigned key=_key;
+            NSUInteger frameNum=frames;
+            [cmd addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                dispatch_semaphore_signal(sem);
+                if(frameNum<3)fprintf(stderr,"frame id=%u status=%ld\n",key,(long)completed.status);
+                [weakSelf finishOnRenderThread:completed token:token];
+            }];
             [cmd presentDrawable:drawable];
             [cmd commit];
-            [cmd waitUntilCompleted];
-            if(frames<3)fprintf(stderr,"frame id=%u status=%ld\n",_key,(long)cmd.status);
-            [self finishOnRenderThread:cmd token:token];
         }
     }
 }

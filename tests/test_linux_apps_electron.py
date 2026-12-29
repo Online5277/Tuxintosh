@@ -30,6 +30,8 @@ class TestLinuxAppsElectron(unittest.TestCase):
             feat = next(a for a in argv if a.startswith("--enable-features="))
             self.assertIn("CanvasOopRasterization", feat)
             self.assertIn("WaylandWindowDecorations", feat)
+            dis = next(a for a in argv if a.startswith("--disable-features="))
+            self.assertIn("Vulkan", dis)
 
     def test_ignores_non_electron_shell_wrapper(self):
         with tempfile.TemporaryDirectory() as tmp:

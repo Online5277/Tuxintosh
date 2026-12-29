@@ -1036,14 +1036,49 @@ struct Portal : QObject {
         if(fifo<0)return;
         for(int i=0;i<256;++i){
             char buf[4096];
-            auto n=read(fifo,buf,sizeof(buf));if(n<=0)return;
+            auto n=read(fifo,buf,sizeof(buf));
+            if(n<=0)break;
             lines.append(buf,n);
-            for(auto end=lines.indexOf('\n');end>=0;end=lines.indexOf('\n')){
-                if(end>0 && end<256)route(lines.left(end));
-                lines.remove(0,end+1);
-            }
-            if(lines.size()>255)lines.clear();
+            if(lines.size()>131072)break;
         }
+        if(lines.isEmpty())return;
+        // Coalesce consecutive pointer moves for the same window within a drained
+        // batch (prevents 1000 Hz mouse-hover floods from thrashing Chromium/Electron
+        // DOM hit-testing and tooltip churn) while preserving exact ordering with
+        // clicks, scrolls, keys, leaves, and focus changes.
+        QByteArray pendingMove;
+        int pendingMoveWin=0;
+        auto flushMove=[&]{
+            if(!pendingMove.isEmpty()){
+                route(pendingMove);
+                pendingMove.clear();
+                pendingMoveWin=0;
+            }
+        };
+        qsizetype pos=0;
+        for(qsizetype end=lines.indexOf('\n',pos);end>=0;end=lines.indexOf('\n',pos)){
+            const qsizetype len=end-pos;
+            if(len>0 && len<256){
+                const QByteArray line=lines.mid(pos,len);
+                const qsizetype sp=line.indexOf(' ');
+                int winId=0;
+                const bool isMove=sp>0 && line.size()>sp+6 &&
+                    !memcmp(line.constData()+sp," move ",6) &&
+                    std::from_chars(line.constData(),line.constData()+sp,winId).ec==std::errc{};
+                if(isMove){
+                    if(pendingMoveWin && pendingMoveWin!=winId)flushMove();
+                    pendingMoveWin=winId;
+                    pendingMove=line;
+                }else{
+                    flushMove();
+                    route(line);
+                }
+            }
+            pos=end+1;
+        }
+        flushMove();
+        if(pos>0)lines.remove(0,pos);
+        if(lines.size()>255)lines.clear();
     }
     void readInput() {
         int fd=openat(input,".",O_RDONLY|O_CLOEXEC|O_DIRECTORY);

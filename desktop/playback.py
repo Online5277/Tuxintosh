@@ -15,6 +15,7 @@ class Playback:
     def __init__(self, box):
         self.box=Path(box)
         self.name='tux.playback.'+secrets.token_hex(16)
+        self.direct=os.environ.get('TUX_LINUX_AUDIO_DIRECT','1')!='0'
         self.proc=None
         self.config=None
         self.route=None
@@ -71,10 +72,10 @@ class Playback:
         fd=os.open(self.box/'playback',os.O_WRONLY|os.O_NONBLOCK|os.O_CLOEXEC|os.O_NOFOLLOW)
         try:
             if not os.path.samestat(pipe,os.fstat(fd)):return
-            # Never grow the shared queue. On large pipes, bound stale data
-            # to ~43ms and retain room for a 1024-frame stereo quantum.
-            if fcntl.fcntl(fd,fcntl.F_GETPIPE_SZ)>16384:
-                with contextlib.suppress(OSError):fcntl.fcntl(fd,fcntl.F_SETPIPE_SZ,16384)
+            # Retain enough FIFO headroom (~170 ms at 48 kHz float32 stereo) so brief
+            # window-switch or GPU bursts never overflow the pipe and drop PCM frames.
+            if fcntl.fcntl(fd,fcntl.F_GETPIPE_SZ)>65536:
+                with contextlib.suppress(OSError):fcntl.fcntl(fd,fcntl.F_SETPIPE_SZ,65536)
             self.proc=subprocess.Popen([Path(__file__).with_name('playback-pw'),self.name,str(fd)],
                     pass_fds=(fd,),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                     env=host,start_new_session=True,bufsize=0)
@@ -100,7 +101,7 @@ class Playback:
             self.ok=os.read(p.stdout.fileno(),1)==b'1' and p.poll() is None
 
     def tick(self,host):
-        if host is None:return
+        if host is None or self.direct:return
         host['TUX_PLAYBACK_SINK']=self.name
         now=time.monotonic()
         if now<self.due:return
@@ -121,6 +122,7 @@ class Playback:
             self._stop()
 
     def prepare(self,env,host,native=True):
+        if self.direct:return
         self.due=0
         self.tick(host)
         try:

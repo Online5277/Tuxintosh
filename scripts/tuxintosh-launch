@@ -147,7 +147,7 @@ def note(msg):
     with contextlib.suppress(OSError):
         print("Apfelkern:", msg, file=sys.stderr, flush=True)
 
-def log_host(pipe, ready, path, addr):
+def log_host(pipe, ready, path, addr, lost=None):
     # Keep app names and driver diagnostics private, and bound disk usage even on errors.
     with pipe, path.open("wb", buffering=0) as f:
         for line in pipe:
@@ -157,6 +157,8 @@ def log_host(pipe, ready, path, addr):
             f.write(line)
             if b"listening on " + addr.encode() in line:
                 ready.set()
+            if lost is not None and (b"(rt-device-lost)" in line or (b"ERROR_DEVICE_LOST" in line and b"was lost at" in line)):
+                lost.set()
 
 def stop(proc):
     if proc is not None and proc.poll() is None:
@@ -266,7 +268,7 @@ def amd_gpu_performance_level(icd_path):
                 node.write_text(prev + "\n", encoding="ascii")
 
 
-def begin_gpu(addr, verbose, portal_dir=None, icd_path=None):
+def begin_gpu(addr, verbose, portal_dir=None, icd_path=None, lost=None):
     icd = icd_path or select_vulkan_icd()[0]
     home = STATE / "driver"
     home.mkdir(exist_ok=True, mode=0o700)
@@ -307,7 +309,7 @@ def begin_gpu(addr, verbose, portal_dir=None, icd_path=None):
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, env=env, cwd=home)
     ready = threading.Event()
-    threading.Thread(target=log_host, args=(proc.stdout, ready, log, addr), daemon=True).start()
+    threading.Thread(target=log_host, args=(proc.stdout, ready, log, addr, lost), daemon=True).start()
     try:
         for _ in range(300):
             if proc.poll() is not None:
@@ -733,6 +735,7 @@ def run_desktop(args, monitor, lock, previous):
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, request_close)
     signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+    gpu_lost = threading.Event()
     try:
         if closing:
             return 1
@@ -770,7 +773,7 @@ def run_desktop(args, monitor, lock, previous):
                     raise RuntimeError(f"{gpu_label} driver unavailable ({icd_path})")
                 if not (DEFAULT_ROOT / "System/Library/Extensions" / BUNDLE / "Contents/MacOS/reims-graphics").is_file():
                     raise RuntimeError("Metal driver missing from the Mac")
-                host = begin_gpu(addr, args.diagnostic, portal_dir, icd_path=icd_path)
+                host = begin_gpu(addr, args.diagnostic, portal_dir, icd_path=icd_path, lost=gpu_lost)
                 set_process_nice(host.pid, -6)
             except (OSError, RuntimeError) as exc:
                 note(f"{exc}. Using the original display mode.")
@@ -998,7 +1001,18 @@ def run_desktop(args, monitor, lock, previous):
                 time.sleep(0.04)
         except (OSError, ValueError, RuntimeError, KeyError) as exc:
             note(f"Boot directory or optional About lookup unavailable: {exc}")
-        return window.wait()
+        while window.poll() is None:
+            if gpu_lost.wait(0.25):
+                note("GPU device lost (VK_ERROR_DEVICE_LOST); tearing down Mac session cleanly so display/input recovers.")
+                time.sleep(0.6)
+                request_close(signal.SIGTERM, None)
+                try:
+                    window.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    window.kill()
+                    window.wait()
+                return 74
+        return window.returncode
     finally:
         if window is not None:
             if window.poll() is None:

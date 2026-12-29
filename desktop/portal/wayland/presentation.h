@@ -21,6 +21,7 @@ class Presentation {
         wl_resource* resource = nullptr;
         wl_resource* surfaceRes = nullptr;
         QPointer<QWaylandSurface> surface;
+        timespec commitTs{};
         bool committed = false;
     };
     wl_global* global = nullptr;
@@ -57,7 +58,7 @@ class Presentation {
             wl_resource_destroy(fb);
             return;
         }
-        auto* entry = new Entry{self, fb, surfaceRes, surface, false};
+        auto* entry = new Entry{self, fb, surfaceRes, surface, {}, false};
         wl_resource_set_implementation(fb, nullptr, entry, onFeedbackDestroy);
         self->entries.push_back(entry);
     }
@@ -90,11 +91,16 @@ public:
 
     void commit(wl_resource* surfaceRes) {
         if (entries.empty()) return;
+        timespec now{};
+        clock_gettime(CLOCK_MONOTONIC, &now);
         std::vector<Entry*> superseded;
         for (Entry* e : entries) {
             if (e->surfaceRes != surfaceRes) continue;
             if (e->committed) superseded.push_back(e);
-            else e->committed = true;
+            else {
+                e->commitTs = now;
+                e->committed = true;
+            }
         }
         for (Entry* e : superseded) finishDiscarded(e);
     }
@@ -113,10 +119,6 @@ public:
         if (entries.empty()) return;
         timespec ts{};
         clock_gettime(CLOCK_MONOTONIC, &ts);
-        const uint64_t sec = static_cast<uint64_t>(ts.tv_sec);
-        const uint32_t secHi = static_cast<uint32_t>(sec >> 32);
-        const uint32_t secLo = static_cast<uint32_t>(sec & 0xffffffffu);
-        const uint32_t nsec = static_cast<uint32_t>(ts.tv_nsec);
         const uint32_t mscHi = static_cast<uint32_t>(msc >> 32);
         const uint32_t mscLo = static_cast<uint32_t>(msc & 0xffffffffu);
         constexpr uint32_t flags = WP_PRESENTATION_FEEDBACK_KIND_VSYNC |
@@ -132,6 +134,20 @@ public:
         for (Entry* e : ready) {
             wl_resource* fb = e->resource;
             if (!fb) continue;
+            // Ensure presented timestamp is strictly after commit time so Chromium
+            // Viz never computes negative frame latency when a commit lands right
+            // beside the monotonic vblank tick.
+            timespec pts = ts;
+            if (pts.tv_sec < e->commitTs.tv_sec ||
+                (pts.tv_sec == e->commitTs.tv_sec && pts.tv_nsec <= e->commitTs.tv_nsec)) {
+                pts = e->commitTs;
+                pts.tv_nsec += 1000;
+                if (pts.tv_nsec >= 1000000000L) {
+                    pts.tv_sec += 1;
+                    pts.tv_nsec -= 1000000000L;
+                }
+            }
+            const uint64_t psec = static_cast<uint64_t>(pts.tv_sec);
             wl_client* client = wl_resource_get_client(fb);
             if (output && client) {
                 const auto resources = QWaylandOutputPrivate::get(output)->resourceMap();
@@ -140,7 +156,12 @@ public:
                     wp_presentation_feedback_send_sync_output(fb, it.value()->handle);
                 }
             }
-            wp_presentation_feedback_send_presented(fb, secHi, secLo, nsec, refreshNs, mscHi, mscLo, flags);
+            wp_presentation_feedback_send_presented(
+                fb,
+                static_cast<uint32_t>(psec >> 32),
+                static_cast<uint32_t>(psec & 0xffffffffu),
+                static_cast<uint32_t>(pts.tv_nsec),
+                refreshNs, mscHi, mscLo, flags);
             wl_resource_destroy(fb);
         }
     }

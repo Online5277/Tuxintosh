@@ -1009,6 +1009,15 @@ def wayland_argv(app, argv):
                 out[feat_idx] = out[feat_idx] + "," + ",".join(add)
         else:
             out.append("--enable-features=" + ",".join(wanted_features))
+        # Chromium's ozone/wayland backend rejects Vulkan and logs probe errors
+        # before falling back to ANGLE OpenGL ES 3.2; skip the failing Vulkan probe.
+        dis_idx = next((i for i, a in enumerate(out) if a.startswith("--disable-features=")), None)
+        if dis_idx is not None:
+            existing_dis = set(out[dis_idx].split("=", 1)[1].split(","))
+            if "Vulkan" not in existing_dis:
+                out[dis_idx] = out[dis_idx] + ",Vulkan"
+        else:
+            out.append("--disable-features=Vulkan")
     return out
 
 
