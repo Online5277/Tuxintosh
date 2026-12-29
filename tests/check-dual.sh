@@ -12,6 +12,7 @@ trap 'rm -rf "$out"' EXIT
   cd "$out"
   printf A >original
   printf B >loginwindow-dual
+  chmod 755 loginwindow-dual
   ./login
 )
 "${CXX:-c++}" -std=c++20 -Ikernel -Ikernel/arch/x86_64 tests/session_video.cpp -o "$out/video"

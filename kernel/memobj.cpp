@@ -1089,6 +1089,22 @@ int mapped_root(const MapInfo& mi) {
          id > 0 && id < kEntries ? id : -1;
 }
 
+// Fork can snapshot a different thread halfway through a cache update.
+// In the child discard that entry before allowing the next device probe.
+struct MapsDeviceCache {
+  std::atomic_flag lock = ATOMIC_FLAG_INIT;
+  dev_t dev = 0;
+  uint32_t minor = 0;
+  size_t dir_len = 0;
+  char dir[path::kMax];
+
+  void reset() {
+    dir_len = 0;
+    lock.clear(std::memory_order_relaxed);
+  }
+};
+MapsDeviceCache g_maps_device;
+
 // Apfelkern: On Btrfs, fstat() returns the subvolume's anonymous st_dev while
 // /proc/self/maps prints the superblock's s_dev. Fast path checks direct equality;
 // on Btrfs mismatch, verify and cache the superblock device and canonical directory
@@ -1102,18 +1118,12 @@ bool same_maps_dev(int fd, const struct stat& st, const MapInfo& mi) {
   if (!slash || slash == mi.path) return false;
   const size_t dir_len = static_cast<size_t>(slash - mi.path);
 
-  static std::atomic_flag lock = ATOMIC_FLAG_INIT;
-  static dev_t cached_dev = 0;
-  static uint32_t cached_minor = 0;
-  static size_t cached_dir_len = 0;
-  static char cached_dir[path::kMax];
-
   {
-    while (lock.test_and_set(std::memory_order_acquire)) {}
-    const bool hit = cached_dev == st.st_dev && cached_dir_len == dir_len &&
-                     cached_minor == mi.dev_minor && dir_len > 0 &&
-                     memcmp(cached_dir, mi.path, dir_len) == 0;
-    lock.clear(std::memory_order_release);
+    while (g_maps_device.lock.test_and_set(std::memory_order_acquire)) {}
+    const bool hit = g_maps_device.dev == st.st_dev && g_maps_device.dir_len == dir_len &&
+                     g_maps_device.minor == mi.dev_minor && dir_len > 0 &&
+                     memcmp(g_maps_device.dir, mi.path, dir_len) == 0;
+    g_maps_device.lock.clear(std::memory_order_release);
     if (hit) return true;
   }
 
@@ -1127,15 +1137,15 @@ bool same_maps_dev(int fd, const struct stat& st, const MapInfo& mi) {
   const char* pslash = strrchr(probe_mi.path, '/');
   if (!pslash || pslash == probe_mi.path) return false;
   const size_t pdir_len = static_cast<size_t>(pslash - probe_mi.path);
-  if (pdir_len >= sizeof cached_dir) return false;
+  if (pdir_len >= sizeof g_maps_device.dir) return false;
 
-  while (lock.test_and_set(std::memory_order_acquire)) {}
-  cached_dev = st.st_dev;
-  cached_minor = probe_mi.dev_minor;
-  cached_dir_len = pdir_len;
-  memcpy(cached_dir, probe_mi.path, pdir_len);
-  cached_dir[pdir_len] = '\0';
-  lock.clear(std::memory_order_release);
+  while (g_maps_device.lock.test_and_set(std::memory_order_acquire)) {}
+  g_maps_device.dev = st.st_dev;
+  g_maps_device.minor = probe_mi.dev_minor;
+  g_maps_device.dir_len = pdir_len;
+  memcpy(g_maps_device.dir, probe_mi.path, pdir_len);
+  g_maps_device.dir[pdir_len] = '\0';
+  g_maps_device.lock.clear(std::memory_order_release);
 
   return probe_mi.dev_minor == mi.dev_minor && pdir_len == dir_len &&
          memcmp(probe_mi.path, mi.path, dir_len) == 0;
@@ -1436,6 +1446,7 @@ void reset_local() {
   // another parent thread held them at the moment of fork(), matching vm::reset().
   g_regions.reset(false);
   g_local_lock.clear(std::memory_order_relaxed);
+  g_maps_device.reset();
   // Apfelkern: the live prefix is the only readable part. insert_slot_locked
   // overwrites the whole slot before advancing it. Leave the unused pages
   // shared with the parent instead of privately zeroing all 512 mappings.
@@ -1452,6 +1463,7 @@ void reset_local() {
 void reset_lock_after_fork() {
   g_regions.reset(true);
   g_local_lock.clear(std::memory_order_relaxed);
+  g_maps_device.reset();
   g_completed_lock.clear(std::memory_order_relaxed);
   memset(g_completed, 0, sizeof g_completed);
   g_completed_next = 0;

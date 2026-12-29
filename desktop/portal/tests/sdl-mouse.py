@@ -4,7 +4,7 @@ from pathlib import Path
 import os, socket, subprocess, runpy, tempfile, time, sys, json, select
 D = Path(__file__).resolve().parent
 helper = runpy.run_path(str(D/'xgrab.py'))
-Satellite, stop = helper['Satellite'], helper['stop']
+Satellite, stop, cursor = helper['Satellite'], helper['stop'], helper['cursor']
 
 def test(driver, out, dst):
     env = dict(PATH='/usr/bin:/bin', HOME=str(base), XDG_RUNTIME_DIR=str(base),
@@ -83,6 +83,10 @@ def test(driver, out, dst):
                 pipe.write(''.join(f'{wid} {op}\n' for op in ops).encode())
             send('focus 1','move 90 90')
             wait(lambda:'focus 1' in lines() and 'pointer 1' in lines(),'initial focus')
+            def expect_cursor(mode):
+                wait(lambda: cursor(base, meta) == mode, f'expected cursor mode {mode}')
+
+            expect_cursor(None)
             cycles=3
             assert 1<=cycles<=8
             for cycle in range(cycles):
@@ -91,6 +95,7 @@ def test(driver, out, dst):
                 wait(lambda:peer and lines().count('mode 1')==cycle+1,'relative request')
                 settle(.12)
                 assert peer,controls
+                expect_cursor('camera')
                 for dx,dy in [(3,-5),(-4,7),(11,-2)]:
                     offset=len(lines())
                     host.sendto(f'REL {wid} {dx} {dy}'.encode(),peer)
@@ -99,6 +104,7 @@ def test(driver, out, dst):
                 wait(lambda:sum(s.startswith('wheel 1 ') for s in lines())==cycle+1,'wheel during lock')
                 request('0')
                 wait(lambda:peer is None and lines().count('mode 0')==cycle+1,'relative release')
+                expect_cursor(None)
                 settle()
                 send('move 110 90','button 273 1 110 90','button 273 0 110 90','scroll 0 -1 110 90')
                 wait(lambda:sum(s.startswith('wheel 0 ') for s in lines())==cycle+1,'wheel after release')
@@ -116,9 +122,11 @@ def test(driver, out, dst):
                 request('1')
                 wait(lambda:peer and lines().count('mode 1')==cycles+1,'focus test lock')
                 settle(.12)
+                expect_cursor('camera')
                 old=peer
                 send('focus 0')
                 wait(lambda:peer is None and lines().count('focus 0')==cycles+1,'blur during lock')
+                expect_cursor(None)
                 host.sendto(f'REL {wid} 8 12'.encode(),old)
                 settle(.1)
                 assert not any(s.startswith('motion 1 8 12 ') for s in lines())
@@ -130,15 +138,32 @@ def test(driver, out, dst):
                     send('focus 1','move 75 91')
                 wait(lambda:peer and lines().count('focus 1')==cycles+2,'lock after refocus')
                 settle(.12)
+                expect_cursor('camera')
                 host.sendto(f'REL {wid} -6 19'.encode(),peer)
                 wait(lambda:any(s.startswith('motion 1 -6 19 ') for s in lines()),'recovered delta')
                 send('scroll 0 1 75 91')
                 wait(lambda:sum(s.startswith('wheel 1 ') for s in lines())==cycles+1,'wheel after refocus')
                 request('0')
                 wait(lambda:peer is None and lines().count('mode 0')==cycles+1,'final release')
+                expect_cursor(None)
                 resumed=[tuple(map(int,s.split()[2:4])) for s in lines() if s.startswith('motion 1 ')][3*cycles:]
                 assert [v for v in resumed if v!=(0,0)]==[(-6,19)], ('absolute motion leaked into relative mode on reentry',resumed)
                 print('PASS',driver,'focus lost during capture, stale input rejected, relock and wheel')
+            # A game may draw the cursor itself, or keep the mouse confined
+            # even while switching between camera control and visible menus.
+            request('h')
+            expect_cursor('hidden')
+            request('s')
+            expect_cursor(None)
+            request('g')
+            expect_cursor('confined')
+            request('1')
+            expect_cursor('camera')
+            request('0')
+            expect_cursor('confined')
+            request('u')
+            expect_cursor(None)
+            print('PASS',driver,'software cursor, visible grab, camera, confined menu, free pointer')
             request('q')
             assert client.wait(timeout=2)==0
             print('PASS',driver,f'{cycles} lock cycles, {cycles*3} isolated deltas, {cycles*2} scrolls, {cycles} right clicks, {cycles} refocus')

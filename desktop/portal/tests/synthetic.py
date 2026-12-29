@@ -48,9 +48,17 @@ with tempfile.TemporaryDirectory(prefix="portal-test-") as tmp:
             data,addr = host.recvfrom(128)
             assert data==f'LOCK {server.pid} 1'.encode(),data
             # No input until the outer F6 controller confirms the correct ID.
-            for message in [b'REL 1 6 6',b'ACTIVE 2',b'REL 2 8 9',b'ACTIVE 1',b'REL 1 1.5 -2.25']:
+            cursor = base/'cursor.json'
+            for message in [b'REL 1 6 6',b'ACTIVE 2',b'REL 2 8 9']:
+                host.sendto(message,addr)
+            assert host.recvfrom(128)[0] == data
+            assert not cursor.exists(), 'pending lock hid the pointer'
+            for message in [b'ACTIVE 1',b'REL 1 1.5 -2.25']:
                 host.sendto(message,addr)
             wait(lambda:info(1)['title']=='Retitled')
+            wait(cursor.is_file)
+            state = json.loads(cursor.read_bytes())
+            assert (state['mode'], state['session'], state['id']) == ('camera', a['session'], 1), state
             assert info(1)['seq']==1,info(1)
             pipe.write(b'1 scroll 1 0 20 22\n1 scroll 0 -1 20 22\n')
             pipe.write(b'1 scroll120 30 -90 20 22\n1 scroll120 0 1 20 22\n')
@@ -59,6 +67,8 @@ with tempfile.TemporaryDirectory(prefix="portal-test-") as tmp:
             host.sendto(b'CANCEL 1',addr)
             host.sendto(b'REL 1 7 7',addr)
             wait(lambda:host.recvfrom(128)[0]==f'UNLOCK {server.pid} 1'.encode())
+            wait(lambda: not cursor.exists())
+            print('PASS camera cursor requires confirmed owner and clears on capture cancellation')
             pipe.write(b'1 scroll -1 0 20 22\n1 scroll 0 1 20 22\n')
             pipe.write(b'1 scroll120 -30 90 20 22\n1 scroll120 0 -1 20 22\n')
             pipe.write(b'1 scroll120 0 2401 20 22\n1 scroll 0 -21 20 22\n1 scroll 0 0 20 22\n')

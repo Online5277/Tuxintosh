@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Run a click-to-lock and scroll test on a new, private, software-only display."""
+import json
 import os
 import runpy
 import socket
@@ -10,6 +11,19 @@ import time
 from pathlib import Path
 
 Satellite = runpy.run_path(str(Path(__file__).resolve().parents[2] / 'satellite.py'))['Satellite']
+
+
+def cursor(base, meta):
+    try:
+        state = json.loads((base / 'cursor.json').read_bytes())
+    except FileNotFoundError:
+        return None
+    assert state['session'] == meta['session'] and state['id'] == meta['id'], state
+    assert state['revision'] > 0, state
+    if state['mode'] == 'confined':
+        assert (state['width'], state['height']) == (meta['logical_width'], meta['logical_height']), state
+        assert 0 <= state['x'] < state['width'] and 0 <= state['y'] < state['height'], state
+    return state['mode']
 
 
 def stop(proc, grace=1):
@@ -56,6 +70,7 @@ def run(out, fixture, base, host):
                                       env=dict(env, DISPLAY=satellite.display), stdout=log)
         wait(lambda: satellite.poll() or satellite.process, 'private Satellite')
         wait(lambda: (base / 'win-1.json').is_file(), 'fixture window')
+        meta = json.loads((base / 'win-1.json').read_bytes())
         with (base / 'input/events').open('wb', buffering=0) as pipe:
             def send(*ops):
                 pipe.write(''.join(f'1 {op}\n' for op in ops).encode())
@@ -81,6 +96,7 @@ def run(out, fixture, base, host):
                         break
             else:
                 raise AssertionError('No sustained request for F6 capture')
+            wait(lambda: cursor(base, meta) == 'camera', 'XFixes hidden pointer + lock')
             # No other pointer events between deltas. A v4 parent never
             # supplies a wl_pointer.frame that would flush Xwayland for us.
             x, y = 180, 120
@@ -95,6 +111,7 @@ def run(out, fixture, base, host):
             wait(lambda: 'button 4 0' in lines(), 'wheel during lock')
             send('button 272 0 200 170')
             wait(lambda: 'ungrabbed' in lines(), 'XUngrabPointer')
+            wait(lambda: cursor(base, meta) is None, 'cursor restored before mouse movement')
             send('move 240 175', 'scroll 0 -1 240 175')
             wait(lambda: 'button 5 0' in lines(), 'wheel after release')
             send('button 273 1 240 175', 'button 273 0 240 175')
@@ -110,7 +127,7 @@ def run(out, fixture, base, host):
                 ((1, 1), (4, 1), (4, 0), (1, 0), (5, 1), (5, 0),
                  (3, 1), (3, 0), (4, 1), (4, 0))], lines()
             print('PASS X11 click capture, 5 isolated XI2 deltas, wheel during lock, '
-                  'release, right click, refocus and stationary wheel')
+                  'cursor restoration, right click, refocus and stationary wheel')
     finally:
         stop(client)
         if satellite:

@@ -29,6 +29,7 @@ Focus changes release abandoned drags and reconcile button and modifier state. T
 * The broker and compositor select an NVIDIA render node through Vulkan. To request a particular node, set `APFELKERN_RENDER_NODE` to the corresponding DRM device path. The accelerated path requires a compatible NVIDIA driver.
 * Eligible single-plane DMA-BUF frames stay alive until the receiver finishes a GPU transfer. AppKit presents the resulting Metal texture. Other supported layouts use GPU staging, with up to three frames per surface and 256 MiB total per broker. Shared-memory clients can supply pixels without DMA-BUF.
 * Relative mouse input needs a focused window, a pointer lock or confinement request, and active input capture. Losing focus or missing a heartbeat releases capture.
+* A confirmed camera lock hides the macOS pointer. In a confined menu the native pointer follows the game's clipped coordinates. An explicit invisible cursor lets a game draw its own. Releasing the lock, switching apps or closing the window restores normal cursor handling. A stale portal loses its cursor lease after one second. This uses Wayland pointer signals, including those translated from X11. A game that never signals a mode change may need separate handling.
 * A focused Linux app can exchange UTF-8 text, PNG images and local file selections with the Mac pasteboard through Command-C, Command-X and Command-V. In terminals use Command-Shift-C and Command-Shift-V. Long selections use 4 KiB packets, bounded by 8 MiB for text, 64 MiB for PNG and 1 MiB for file URLs. Lost focus cancels pending transfers. These app gestures are independent of the desktop clipboard setting.
 
 The offscreen Wayland check uses synthetic windows, shared memory, a simulated handoff and a private clipboard. It checks window relationships, server decorations, focus, input, cancellation, clipboard transfer, fullscreen and teardown. It does not exercise physical input, GPU presentation or the running macOS session.
@@ -39,9 +40,18 @@ The Wayland fixture also exercises confinement to a rectangle, overlapping views
 
 After the first GPU buffer has been negotiated, the compositor can submit another DMA-BUF as soon as the Wayland commit finishes. Synchronized child surfaces finish their state changes before submission. The output clock uses a monotonic timer at the advertised refresh rate, with a Qt timer fallback. It sends one callback batch after a stall. A single mapped shared-memory window can also publish early while its size and crop are stable. Parent and child window updates stay on the output clock. Bursts are coalesced so a busy client cannot enqueue unlimited redraws. Packed shared-memory buffers can skip a temporary allocation. AppKit can copy an uncropped, already premultiplied BGRA buffer directly into its drawable. The texture sampling pass still handles crop and alpha adjustments. Neither path requires a video encoder.
 
-AppKit watches for completed frame metadata appearing in the app’s private surface directory. The refresh timer remains available for dropped notifications, clipboard work and incomplete frames. The renderer waits for Metal to finish before reusing an upload buffer. If a GPU command fails, the app requests a fresh copy of the current frame once. The compositor ignores stale requests and shared-memory frames.
+AppKit watches for completed frame metadata appearing in the app’s private surface directory. The refresh timer remains available for dropped notifications, clipboard work and incomplete frames. Each surface submits one frame at a time. A worker waits for Metal while the main thread handles pointer and window events. If several frames arrive during the wait, the renderer reads the newest one when it can reuse the upload buffer. If a GPU command fails, the app requests a fresh copy of the current frame once. The compositor ignores stale requests and shared-memory frames.
 
 A new pointer constraint is checked after the current group of Wayland requests. A short series of retries allows for capture negotiation before returning to the normal heartbeat. Movement after an idle period can wake a pending request. Input still requires host confirmation for the focused surface.
+
+The [frame scheduling check](tests/frame-coalescing.m) holds a simulated Metal command until the main queue responds. It checks frame replacement, failure recovery and a late completion after the window has closed. Build it on macOS from this directory with the same SDK as SurfaceHost.
+
+```sh
+clang -fobjc-arc -fblocks -fno-modules tests/frame-coalescing.m -o frame-check \
+  -framework AppKit -framework Foundation -framework CoreFoundation -framework ImageIO \
+  -framework QuartzCore -framework Metal -framework CoreGraphics
+./frame-check
+```
 
 ## Audio and screen sharing
 

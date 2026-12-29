@@ -7,6 +7,8 @@ here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 out=${1:-"$here/../../../build/metal/bin/linux-portal"}
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$here/cursor-state.c" -lm -o "$tmp/cursor-state"
+"$tmp/cursor-state"
 protocols=$(pkg-config --variable=pkgdatadir wayland-protocols)
 bindings=()
 for feature in relative-pointer pointer-constraints xdg-decoration xdg-activation xdg-shell; do
@@ -26,3 +28,4 @@ timeout 20 python3 -IB "$here/synthetic.py" "$out/apfelkern-wayland" "$tmp/clien
 timeout 20 python3 -IB "$here/confine.py" "$out/apfelkern-wayland" "$tmp/client"
 timeout 40 python3 -IB "$here/clipboard.py" "$out/apfelkern-wayland" "$tmp/client"
 timeout 20 python3 -IB "$here/actions.py" "$out/apfelkern-wayland" "$tmp/client"
+timeout 20 python3 -IB "$here/pointer_lifecycle.py" "$out/apfelkern-wayland" "$tmp/client"

@@ -22,6 +22,17 @@ The administrator step adds only `/usr/local/bin/tuxintosh-session` and `/usr/sh
 
 When ready, save work, sign out, choose **Tuxintosh** at the greeter and sign in. The compositor uses temporary configuration and state directories, a private D-Bus session and a private control socket. Only its own instance receives display commands. Guest applications still run with your account's file access. Review the [Linux integration notes](../desktop/README.md) before enabling those components.
 
+## Keeping the login helper with a build
+
+If two builds share an existing guest, each can load its own Finder and menu bar helper without changing the guest installation. After building, copy the single-display helper next to both kernels in that checkout.
+
+```sh
+install -m755 build/guest-session/apfelkern-session build/metal/kernel/loginwindow-single
+install -m755 build/guest-session/apfelkern-session build/runtime/kernel/loginwindow-single
+```
+
+Repeat after rebuilding the helper. Remove those two copies to use the installed guest helper again. The dual-display build already includes its own `loginwindow-dual`. Helper selection applies only to the Tuxintosh login executable.
+
 ## Monitor selection
 
 At each Mac boot the controller reads active outputs from its own compositor. It uses the leftmost compatible output first. With exactly two unmirrored, unrotated displays at scale 1 and equal pixel dimensions, it arranges them side by side and checks their positions before asking for a second guest display. Both physical displays stay on their preferred modes.

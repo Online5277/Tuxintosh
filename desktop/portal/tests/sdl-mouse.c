@@ -59,6 +59,14 @@ int main(void) {
         if (poll(&pfd,1,0)>0) {
             char c;
             if (read(STDIN_FILENO,&c,1)!=1 || c=='q') break;
+            if (c=='s' || c=='h') {
+                if (SDL_ShowCursor(c=='s'?SDL_ENABLE:SDL_DISABLE)<0) return error("show");
+                printf("show %d\n",SDL_ShowCursor(SDL_QUERY));
+            }
+            if (c=='g' || c=='u') {
+                SDL_SetWindowMouseGrab(w,c=='g'?SDL_TRUE:SDL_FALSE);
+                printf("grab %d\n",SDL_GetWindowMouseGrab(w));
+            }
             if (c=='1' || c=='0') {
                 if (SDL_SetRelativeMouseMode(c=='1'?SDL_TRUE:SDL_FALSE) < 0) return error("relative");
                 printf("mode %d\n",SDL_GetRelativeMouseMode());

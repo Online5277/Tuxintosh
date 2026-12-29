@@ -36,7 +36,15 @@ static struct Window {
     struct xdg_popup* popup;
     int mapped;
 } windows[4];
-static int locked,done,confinement_test;
+static int locked,done,confinement_test,pointer_test;
+static unsigned seat_names,seat_caps;
+static void capabilities(void* data,struct wl_seat* s,uint32_t caps){
+    (void)data;(void)s;seat_caps=caps;
+}
+static void seat_name(void* data,struct wl_seat* s,const char* name){
+    (void)data;(void)s;assert(name && *name);++seat_names;
+}
+static const struct wl_seat_listener seat_events={capabilities,seat_name};
 static void bind_global(void* ptr,struct wl_registry* r,uint32_t n,const char* iface,uint32_t v){
     (void)ptr;(void)v;
 #define BIND(target,protocol) if(!strcmp(iface,#protocol))target=wl_registry_bind(r,n,&protocol##_interface,1)
@@ -45,7 +53,11 @@ static void bind_global(void* ptr,struct wl_registry* r,uint32_t n,const char* i
     BIND(decorations,zxdg_decoration_manager_v1);
     BIND(shm,wl_shm);
     BIND(subcomp,wl_subcompositor);
-    BIND(seat,wl_seat);
+    if(!strcmp(iface,"wl_seat")){
+        assert(!seat);
+        seat=wl_registry_bind(r,n,&wl_seat_interface,pointer_test ? (v<5?v:5) : 1);
+        wl_seat_add_listener(seat,&seat_events,NULL);
+    }
     BIND(device_manager,wl_data_device_manager);
     BIND(shell,xdg_wm_base);
     BIND(constraints,zwp_pointer_constraints_v1);
@@ -132,8 +144,14 @@ static void delta(void* data,struct zwp_relative_pointer_v1* p,uint32_t hi,uint3
 }
 static const struct zwp_relative_pointer_v1_listener motion={delta};
 #include "selection.inc"
+static uint32_t enter_serial, first_enter;
 static void enter_pointer(void *ctx, struct wl_pointer *p, uint32_t seq, struct wl_surface *s, wl_fixed_t x,wl_fixed_t y) {
- (void)ctx;(void)p;(void)seq;(void)s;(void)x;(void)y;
+ (void)ctx;(void)p;(void)s;(void)x;(void)y;
+ if(pointer_test){
+    if(!first_enter)first_enter=seq;
+    enter_serial=seq;
+    puts("enter");
+ }
 }
 static void leave_pointer(void *ctx, struct wl_pointer *p, uint32_t seq, struct wl_surface *s) {
  (void)ctx;(void)p;(void)seq;(void)s;
@@ -144,7 +162,7 @@ static void moved_pointer(void *ctx, struct wl_pointer *p, uint32_t t, wl_fixed_
 }
 static void button_pointer(void *ctx, struct wl_pointer *p, uint32_t seq, uint32_t t, uint32_t b, uint32_t d) {
  (void)ctx;(void)p;(void)seq;(void)t;
- if(confinement_test)printf("button %u %u\n",b,d);
+ if(confinement_test || pointer_test)printf("button %u %u\n",b,d);
 }
 static void wheel_axis(void *ctx, struct wl_pointer *p, uint32_t t, uint32_t axis,wl_fixed_t delta) {
  (void)ctx;(void)p;(void)t;
@@ -153,8 +171,58 @@ static void wheel_axis(void *ctx, struct wl_pointer *p, uint32_t t, uint32_t axi
  if (locked && ++locked_axes == 5) xdg_toplevel_set_title(windows->top,"Scrolled");
 }
 static const struct wl_pointer_listener events_pointer={enter_pointer,leave_pointer,moved_pointer,button_pointer,wheel_axis};
+static void pointer_frame(void *ctx,struct wl_pointer *p){
+    (void)ctx;(void)p;puts("frame");
+}
+static void axis_source(void *ctx,struct wl_pointer *p,uint32_t source){
+    (void)ctx;(void)p;(void)source;
+}
+static void axis_stop(void *ctx,struct wl_pointer *p,uint32_t time,uint32_t axis){
+    (void)ctx;(void)p;(void)time;(void)axis;
+}
+static void axis_discrete(void *ctx,struct wl_pointer *p,uint32_t axis,int32_t steps){
+    (void)ctx;(void)p;(void)axis;(void)steps;
+}
+static void pointer_lifecycle(void){
+    static const struct wl_pointer_listener events={
+        enter_pointer,leave_pointer,moved_pointer,button_pointer,wheel_axis,
+        pointer_frame,axis_source,axis_stop,axis_discrete
+    };
+    assert(wl_seat_get_version(seat)>=WL_POINTER_RELEASE_SINCE_VERSION);
+    assert(wl_display_roundtrip(display)>=0);
+    assert(seat_names==1 && (seat_caps & WL_SEAT_CAPABILITY_POINTER) &&
+           (seat_caps & WL_SEAT_CAPABILITY_KEYBOARD));
+    printf("seat %u\n",wl_seat_get_version(seat));
+    new_window(0);
+    while(wl_display_roundtrip(display)>=0){
+        int cmd=getchar();
+        if(cmd=='q' || cmd==EOF)return;
+        if(cmd=='p'){
+            new_window(2);
+        }else if(cmd=='t'){
+            // A roundtrip acknowledges all pending pointer events.
+        }else if(cmd=='h' || cmd=='s'){
+            assert(pointer && enter_serial);
+            if(cmd=='s')assert(first_enter!=enter_serial);
+            wl_pointer_set_cursor(pointer,cmd=='s'?first_enter:enter_serial,NULL,0,0);
+        }else if(cmd=='r'){
+            assert(pointer);
+            wl_pointer_release(pointer);
+            pointer=NULL;
+        }else{
+            assert(!pointer && (cmd=='a' || cmd=='b'));
+            pointer=wl_seat_get_pointer(seat);
+            wl_pointer_add_listener(pointer,&events,NULL);
+        }
+        // A title change acknowledges the preceding resource change on the same connection.
+        char title[]={(char)cmd,0};
+        xdg_toplevel_set_title(windows[0].top,title);
+    }
+    assert(!"lost display during pointer test");
+}
 int main(int argc,char **argv){
     confinement_test=argc==2 && !strcmp(argv[1],"confine");
+    pointer_test=argc==2 && !strcmp(argv[1],"pointer-lifecycle");
     setvbuf(stdout,NULL,_IONBF,0);
     display=wl_display_connect("apfelkern-0");assert(display);
     struct wl_registry* registry=wl_display_get_registry(display);
@@ -162,6 +230,11 @@ int main(int argc,char **argv){
     assert(wl_display_roundtrip(display)>=0);
     assert(comp && shell && shm && seat && constraints && manager);
     xdg_wm_base_add_listener(shell,&pong,NULL);
+    if(pointer_test){
+        pointer_lifecycle();
+        wl_display_disconnect(display);
+        return 0;
+    }
     pointer=wl_seat_get_pointer(seat);
     wl_pointer_add_listener(pointer,&events_pointer,NULL);
     clipboard=wl_data_device_manager_get_data_device(device_manager,seat);

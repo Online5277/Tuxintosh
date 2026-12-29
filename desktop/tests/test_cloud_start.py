@@ -3,6 +3,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import os
+import plistlib
 import sys
 import unittest
 from unittest import mock
@@ -34,6 +35,78 @@ class Overlay(unittest.TestCase):
         for k, pins in m._PINS.items():
             self.assertEqual(self.baseline[k], m._read(self.lib / k, pins[0])[3])
         self.assertFalse(list(self.lib.rglob(".*")))
+
+    def token_fixture(self):
+        for rel in (m._CTK_AGENT, "LaunchDaemons/com.apple.ctkd.plist"):
+            target = self.lib / rel
+            target.parent.mkdir(exist_ok=True)
+            target.write_bytes((self.source / rel).read_bytes())
+            os.setxattr(target, "user.idroid.fixture", b"agent")
+            target.chmod(0o444)
+        return self.lib / m._CTK_AGENT
+
+    @mock.patch.dict(os.environ, TUX_CTK_MODE="system")
+    def test_token_route(self):
+        agent = self.token_fixture()
+        original = m._read(agent, m._CTK_PINS[0])
+        daemon = self.lib / "LaunchDaemons/com.apple.ctkd.plist"
+        stamp = m._read(daemon, m._CTK_DAEMON)[3]
+        for _ in range(2):
+            with m.selected_events(self.root) as active:
+                self.assertTrue(active)
+                data, st, attrs, _ = m._read(agent, m._CTK_PINS[1])
+                self.assertEqual(plistlib.loads(data), dict(plistlib.loads(original[0]), Disabled=True))
+                self.assertEqual(st.st_mode, original[1].st_mode)
+                self.assertEqual(attrs, original[2])
+                self.assertEqual(stamp, m._read(daemon, m._CTK_DAEMON)[3])
+            self.assertEqual(original[3], m._read(agent, m._CTK_PINS[0])[3])
+            self.restored()
+
+    @mock.patch.dict(os.environ, TUX_CTK_MODE="system")
+    def test_missing_system_service_keeps_agent(self):
+        agent = self.token_fixture()
+        (self.lib / "LaunchDaemons/com.apple.ctkd.plist").unlink()
+        with m.selected_events(self.root) as active:
+            self.assertTrue(active)
+            m._read(agent, m._CTK_PINS[0])
+        self.restored()
+
+    @mock.patch.dict(os.environ, TUX_CTK_MODE="normal")
+    def test_interrupted_token_route_recovers_even_when_off(self):
+        agent = self.token_fixture()
+        before = m._read(agent, m._CTK_PINS[0])
+        data = plistlib.dumps(dict(plistlib.loads(before[0]), Disabled=True),
+                              fmt=plistlib.FMT_BINARY, sort_keys=False)
+        m._stage(agent, m._CTK_PINS, before, data)
+        with m.selected_events(self.root):
+            self.assertEqual(before[3], m._read(agent, m._CTK_PINS[0])[3])
+        self.restored()
+
+    def test_package_selector_and_override(self):
+        config = self.root / "ctkd-mode"
+        with mock.patch.object(m, "__file__", str(self.root / "cloud_start.py")), mock.patch.dict(os.environ):
+            os.environ.pop("TUX_CTK_MODE", None)
+            self.assertFalse(m._system_ctkd_enabled())
+            config.write_bytes(b"system\n")
+            config.chmod(0o644)
+            self.assertTrue(m._system_ctkd_enabled())
+            os.environ["TUX_CTK_MODE"] = "normal"
+            self.assertFalse(m._system_ctkd_enabled())
+            del os.environ["TUX_CTK_MODE"]
+            config.write_bytes(b"unexpected\n")
+            self.assertFalse(m._system_ctkd_enabled())
+
+    @mock.patch.dict(os.environ, TUX_CTK_MODE="system")
+    def test_unknown_token_agent_is_untouched(self):
+        agent = self.token_fixture()
+        agent.chmod(0o600)
+        agent.write_bytes(b"different firmware")
+        before = agent.stat()
+        with m.selected_events(self.root) as active:
+            self.assertTrue(active)
+            self.assertEqual(agent.read_bytes(), b"different firmware")
+        self.assertEqual(agent.stat().st_ino, before.st_ino)
+        self.restored()
 
     def test_active_then_original(self):
         with m.selected_events(self.root) as ok:

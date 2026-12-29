@@ -56,6 +56,20 @@ build/host/fwprep intel-cloud-jobs -root "$root" -apply
 
 Keep the sibling directory `root.icloud-backup` with that guest. To undo only this five-job update, run `build/host/fwprep intel-cloud-jobs -root "$root" -rollback` before making further launch-cache changes. The command checks the backup and refuses to overwrite later edits. It can also take an explicit `-backup DIR` outside the guest on the same filesystem. Use the same location for both operations.
 
+## Brave startup
+
+On some Intel Tahoe 26.7.3 installations, the per-user CryptoTokenKit agent (`ctkd`) repeatedly exits. Brave can then wait for a reply while starting its token watcher. If the Dock icon keeps bouncing, close the Mac desktop and try one boot from the repository root with the [desktop components](../../README.md#build-and-install) installed.
+
+```sh
+TUX_CTK_MODE=system ./scripts/tuxintosh-launch
+```
+
+The launcher checks the agent, system daemon and launch cache against the tested definitions. On a match it temporarily disables the per-user agent so the system service handles token requests. It restores the agent after shutdown and checks for an interrupted restore at the next boot. It leaves the system daemon, keychains and browser profile alone.
+
+To keep this setting for both the app and login session, run `printf 'system\n' > build/metal/bin/ctkd-mode` in your own build. Remove that file to return to the default, or set `TUX_CTK_MODE=normal` for one boot. Leave the default in place if you depend on per-user smart-card extensions. Those extensions have not been tested in this mode.
+
+The startup check covered opening a local page with a clean profile. A tab that hangs after the browser opens may have a separate cause.
+
 ## Search scope
 
 The Mac scan covers Applications, System Applications and the current user's Applications, Desktop, Documents and Downloads. It limits a pass to 40,000 entries, 2,048 directories and 14 levels. The host sends eligible Linux records in batches with up to 4,096 UTF-8 bytes of text per document. Turning Linux indexing off removes its donated items. Registered Linux apps are separate LaunchServices applications.

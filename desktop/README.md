@@ -73,6 +73,10 @@ For example, launch without sharing host files using `TUX_LINUX_FILES=0 ./script
 
 ## Memory under load
 
+On a normal hardware-accelerated boot, both the application launcher and the login session ask the systemd user manager to group the Mac desktop, its GPU host and the window bridge together. The group requests a CPU weight of 150, compared with the usual 100 for a separate client group. The weight affects how they share a busy CPU. It imposes no CPU quota. Linux also receives a request to protect 10% of host RAM, up to 1.5 GiB, from reclamation when possible. This is a soft preference. The available controllers and parent groups determine how much protection Linux can provide.
+
+Set `TUX_DESKTOP_SCOPE=0` before launch to skip that request. The Mac still starts if the user manager declines it. Heavy GPU workloads can still slow presentation because the desktop and game share a GPU.
+
 When the user service manager supports it, the bridge asks for a separate Linux scope for each eligible native app and its children. Above two thirds of host RAM, Linux can slow allocations and reclaim pages from that scope. This is a soft threshold. It does not reserve RAM for the desktop or prevent a host out-of-memory event. Existing processes, Flatpak apps and launches from file descriptors can run outside these scopes.
 
 Set `TUX_APP_MEMORY_HIGH=0` to opt out. Set `TUX_DEFAULT_HEAP=1` to use the original allocator settings for the GPU host and Metal guest. Both settings apply at launch.
@@ -84,6 +88,7 @@ Run from the repository root. The volume tests use temporary FUSE mounts on synt
 ```sh
 desktop/build-host
 desktop/tests/check-launcher
+python3 -IB desktop/tests/test_desktop_scope.py
 desktop/tests/check-apps
 desktop/tests/check-space
 desktop/index/check

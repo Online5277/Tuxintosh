@@ -140,7 +140,29 @@ static bool deferred() {
   return pending && bounded;
 }
 
+// Simulate the snapshot a child gets while another thread is populating the
+// Btrfs cache. This also exercises the reset path on non-Btrfs test hosts.
+static void check_device_cache_fork() {
+  auto& cache = memobj::g_maps_device;
+  assert(!cache.lock.test_and_set());
+  cache.dir_len = 7;
+  const pid_t pid = fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    memobj::reset_lock_after_fork();
+    assert(cache.dir_len == 0 && !cache.lock.test_and_set());
+    cache.dir_len = 5;
+    memobj::reset_local();
+    _exit(cache.dir_len == 0 && !cache.lock.test_and_set() ? 0 : 1);
+  }
+  int status;
+  assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  assert(cache.dir_len == 7 && cache.lock.test_and_set());
+  cache.reset();
+}
+
 int main() {
+  check_device_cache_fork();
   char parent[] = "./memobj-fork-XXXXXX";
   assert(mkdtemp(parent));
   scratch = std::string(parent) + "/.ikernel-shm";

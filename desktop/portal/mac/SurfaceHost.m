@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // One instance per Linux application, one AppKit window per xdg_toplevel.
 #import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <IOKit/hidsystem/IOLLEvent.h>
 #import "../../guest/files/TuxBrand.h"
 #import <Metal/Metal.h>
@@ -135,6 +136,7 @@ static id<MTLDevice> gpu;
 static id<MTLCommandQueue> queue;
 #include "draw.inc"
 #include "WindowState.h"
+#include "CursorState.h"
 static unsigned packet;
 // Physical key positions. The compositor supplies its xkb keymap to the client.
 static const unsigned short codes[128] = {
@@ -697,6 +699,8 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     }else if(!owner && _shell.parentWindow)[_shell.parentWindow removeChildWindow:_shell];
     if(_popup){
         if(!owner)return;
+        // A Wayland tooltip with an empty input region is a separate
+        // AppKit window. Returning nil from hitTest alone blocks the owner.
         passThrough=[d[@"pass_through"] boolValue];
         _shell.ignoresMouseEvents=passThrough;
         NSRect parent=[owner.shell contentRectForFrameRect:owner.shell.frame];
@@ -957,13 +961,83 @@ static BOOL sameStructuralMeta(NSDictionary *a, NSDictionary *b) {
     NSWindow *splash;
     BOOL mapped, failed, linuxExited;
     NSData *lastRaise;
+    TXCursorState cursor;
+    __weak Surface *cursorView;
+    NSData *lastCursor;
     double launchTime, emptySince;
 }
 - (void)fail:(NSString *)message;
 @end
 @implementation Host
+- (void)setPointerHidden:(BOOL)hide {
+    int change=txCursorVisibility(&cursor,hide);
+    if(change<0)[NSCursor hide];
+    if(change>0)[NSCursor unhide];
+}
+- (void)releasePointer {
+    cursorView=nil;
+    cursor.positioned=false;
+    [self setPointerHidden:NO];
+}
+- (void)lostKeyWindow:(NSNotification *)note {
+    if(note.object==cursorView.window)[self releasePointer];
+}
+- (BOOL)ownsPointer:(Surface *)view {
+    NSWindow *w=view.window;
+    return NSApp.active && w.keyWindow && w.visible && !w.miniaturized &&
+        !view.hiddenOrHasHiddenAncestor && windows[@(view.key)]==view;
+}
+- (void)readPointer:(BOOL)available {
+    if(!available){
+        if(lastCursor){lastCursor=nil;[self releasePointer];}
+        return;
+    }
+    NSData *data=load([root stringByAppendingPathComponent:@"cursor.json"],512);
+    if(!data){[self releasePointer];return;}
+    if([data isEqualToData:lastCursor])return;
+    lastCursor=data;
+    NSDictionary *d=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if(![d isKindOfClass:NSDictionary.class] || ![d[@"id"] isKindOfClass:NSNumber.class] ||
+       ![d[@"session"] isKindOfClass:NSNumber.class] || ![d[@"revision"] isKindOfClass:NSNumber.class]){
+        [self releasePointer];return;
+    }
+    Surface *view=windows[d[@"id"]];
+    if(![self ownsPointer:view] || ![d[@"session"] isEqual:@(view.session)]){
+        [self releasePointer];return;
+    }
+    if(!txCursorAccept(&cursor,view.session,[d[@"revision"] unsignedIntValue],CACurrentMediaTime()))return;
+    if(cursorView!=view)cursor.positioned=false;
+    cursorView=view;
+    id kind=d[@"mode"];
+    if([kind isEqual:@"camera"] || [kind isEqual:@"hidden"]){
+        [self setPointerHidden:YES];return;
+    }
+    [self setPointerHidden:NO];
+    if(![kind isEqual:@"confined"]){[self releasePointer];return;}
+    for(NSString *field in @[@"x",@"y",@"width",@"height"])
+        if(![d[field] isKindOfClass:NSNumber.class]){[self releasePointer];return;}
+    NSRect bounds=view.bounds;
+    double x,y;
+    if(!txCursorPoint([d[@"x"] doubleValue],[d[@"y"] doubleValue],
+                      [d[@"width"] doubleValue],[d[@"height"] doubleValue],
+                      NSWidth(bounds),NSHeight(bounds),&x,&y))return;
+    NSPoint p=NSMakePoint(NSMinX(bounds)+x,NSMinY(bounds)+y);
+    if(!NSPointInRect(p,view.visibleRect))return;
+    p=[view.window convertPointToScreen:[view convertPoint:p toView:nil]];
+    NSArray<NSScreen *> *screens=NSScreen.screens;
+    for(NSScreen *screen in screens)if(NSPointInRect(p,screen.frame)){
+        // Quartz has one origin at the top of the primary display, even on
+        // secondary displays. Warping here produces no extra pointer event.
+        double topY=NSMaxY(screens.firstObject.frame)-p.y;
+        if(txCursorMoved(&cursor,p.x,topY) &&
+           CGWarpMouseCursorPosition(CGPointMake(p.x,topY))!=kCGErrorSuccess)
+            cursor.positioned=false;
+        return;
+    }
+}
 - (void)fail:(NSString *)message {
     if(failed)return;
+    [self releasePointer];
     failed=YES;[timer invalidate];timer=nil;
     [self stopWatching];
     surfaceLog("fatal: %s\n",message.UTF8String ?: "unknown error");
@@ -1009,6 +1083,9 @@ static BOOL sameStructuralMeta(NSDictionary *a, NSDictionary *b) {
     @autoreleasepool {
         [self watch];
         [self scan:sender];
+        if((cursor.hidden || cursor.positioned) &&
+           (CACurrentMediaTime()>=cursor.deadline || ![self ownsPointer:cursorView]))
+            [self releasePointer];
     }
     scanning=NO;
 }
@@ -1179,8 +1256,9 @@ static BOOL sameStructuralMeta(NSDictionary *a, NSDictionary *b) {
                 [view apply:d parent:parent];view.lastApplied=d;view.lastMetadata=json;
                 mapped=YES;emptySince=0;
             }
-            if([view present:pixels size:size dmaSequence:(dma?(uint32_t)seq:0)]){
-                view.sequence=seq;view.metadataPresented=YES;
+            if([view present:pixels size:size dmaSequence:dma?(uint32_t)seq:0]){
+                view.sequence=seq;
+                view.metadataPresented=YES;
             }else retry=YES;
         }
         for(NSNumber *k in gone) {
@@ -1191,6 +1269,7 @@ static BOOL sameStructuralMeta(NSDictionary *a, NSDictionary *b) {
             [view.shell orderOut:nil];[view.shell close];view.shell=nil;
             [windows removeObjectForKey:k];
         }
+        [self readPointer:[files containsObject:@"cursor.json"]];
         // A read-only bridge can request foreground without stealing focus every
         // frame. The producer atomically replaces "raise" with a fresh short token.
         if(windows.count && [files containsObject:@"raise"]) {
@@ -1260,6 +1339,8 @@ static BOOL sameStructuralMeta(NSDictionary *a, NSDictionary *b) {
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
     windows=[NSMutableDictionary new];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(lostKeyWindow:)
+        name:NSWindowDidResignKeyNotification object:nil];
     NSBundle *bundle=NSBundle.mainBundle;
     blur=MIN(100,MAX(0,[[bundle objectForInfoDictionaryKey:@"ApfelkernBackgroundBlur"] intValue]));
     name=[bundle objectForInfoDictionaryKey:@"CFBundleName"] ?: @"Linux Application";
@@ -1321,6 +1402,7 @@ static BOOL sameStructuralMeta(NSDictionary *a, NSDictionary *b) {
         if(v.shell.isKeyWindow && !v.popup)[v windowDidBecomeKey:note];
 }
 - (void)applicationDidResignActive:(NSNotification *)note {
+    [self releasePointer];
     endCopy();
     for(NSNumber *k in [[windows.allKeys sortedArrayUsingSelector:@selector(compare:)] reverseObjectEnumerator]){
         Surface *v=windows[k];
@@ -1329,6 +1411,7 @@ static BOOL sameStructuralMeta(NSDictionary *a, NSDictionary *b) {
     }
 }
 - (void)applicationWillTerminate:(NSNotification *)note {
+    [self releasePointer];
     (void)note;endCopy();[timer invalidate];[self stopWatching];
     for(Surface *v in windows.allValues)[v invalidate];
     if(!linuxExited){

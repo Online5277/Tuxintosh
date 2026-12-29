@@ -1082,7 +1082,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   char host[path::kMax];
   if (int e = path::resolve(guest_path, true, host)) return e;
 #ifdef __x86_64__
-  int fd = open_session_image(guest_path, host, filetype == 2 && hostlink::g_dual_panel);
+  int fd = filetype == 2 ? open_session_image(guest_path, host, hostlink::g_dual_panel)
+                         : open(host, O_RDONLY | O_CLOEXEC);
 #else
   int fd = open(host, O_RDONLY | O_CLOEXEC);
 #endif

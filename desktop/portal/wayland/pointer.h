@@ -233,6 +233,7 @@ public:
         }
     }
     bool captured()const{return active!=nullptr;}
+    bool cameraLocked()const{return active && active->lock;}
     void tick(){
         if(sock<0)return;
         auto t=clock.elapsed();

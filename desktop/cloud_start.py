@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import ctypes
 import hashlib
 import os
+import plistlib
 from pathlib import Path
 import runpy
 import stat
@@ -13,6 +14,16 @@ import tempfile
 
 
 _CACHE = "xpc/launchd.plist"
+# Some Intel installations have a crashing per-user ctkd agent. It shadows
+# the working system token-client endpoint, leaving TKTokenWatcher blocked
+# during browser startup. Only opt in for affected packages. Both endpoints
+# and the one-field change below were verified against these Intel jobs.
+_CTK_AGENT = "LaunchAgents/com.apple.ctkd.plist"
+_CTK_PINS = (
+    "d07afc21263d668d0cfa061e75432e2f0b402b458dbb6726180f776c8b20679c",
+    "e17138babeec07a04e2360b8aa0423f5e672d809bbe3e23617fba437f9efba09",
+)
+_CTK_DAEMON = "3287aeea495e41402728e86a1a60b5e1f4f8275316d6a26fecff6c0d16f30f3a"
 # Baseline, verified patched output, original Apple disk file.
 _PINS = {
     'xpc/launchd.plist': (
@@ -209,6 +220,52 @@ def _prepare(lib):
     return current, replacements
 
 
+def _system_ctkd_enabled():
+    mode = os.environ.get("TUX_CTK_MODE")
+    if mode is not None:
+        return mode == "system"
+    config = Path(__file__).with_name("ctkd-mode")
+    try:
+        _read(config, _digest(b"system\n"))
+    except (OSError, RuntimeError):
+        return False
+    return True
+
+
+@contextmanager
+def _token_service(lib):
+    path = lib / _CTK_AGENT
+    # Finish any interrupted restore even if the user has since opted out.
+    _restore(path, _CTK_PINS, None)
+    if not _system_ctkd_enabled():
+        yield False
+        return
+    try:
+        daemon = lib / "LaunchDaemons/com.apple.ctkd.plist"
+        _check(daemon.resolve(strict=True) == daemon, "unexpected service path")
+        _read(daemon, _CTK_DAEMON, original=True)
+        cache = plistlib.loads(_read(lib / _CACHE, _PINS[_CACHE][0])[0])
+        system = cache["LaunchDaemons"]["/System/Library/LaunchDaemons/com.apple.ctkd.plist"]
+        _check(not system.get("Disabled") and
+               system["MachServices"].get("com.apple.ctkd.token-client") is True,
+               "system token service unavailable")
+        current = _read(path, _CTK_PINS[0])
+        job = plistlib.loads(current[0])
+        job["Disabled"] = True
+        data = plistlib.dumps(job, fmt=plistlib.FMT_BINARY, sort_keys=False)
+        _check(_digest(data) == _CTK_PINS[1], "unexpected token agent output")
+        backup = _stage(path, _CTK_PINS, current, data)
+    except (OSError, RuntimeError, KeyError, ValueError) as exc:
+        _restore(path, _CTK_PINS, None)
+        print(f"Token service fallback skipped ({exc}).", file=sys.stderr)
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        _restore(path, _CTK_PINS, backup)
+
+
 @contextmanager
 def selected_events(root):
     """Use only inside the caller's exclusive boot lock, with the guest stopped."""
@@ -220,6 +277,12 @@ def selected_events(root):
         yield False
         return
     _recover(lib)
+    with _token_service(lib), _selected_events(lib) as active:
+        yield active
+
+
+@contextmanager
+def _selected_events(lib):
     expected = {}
     try:
         current, replacements = _prepare(lib)

@@ -677,10 +677,8 @@ def resolve_display_mode(size, rate, monitor):
         detected_size, detected_rate = detect_display_mode(monitor)
     final_size = size or detected_size or "1920x1080"
     w, h = map(int, final_size.split("x"))
-    if rate is None:
-        final_rate = fit_edid_rate(w, h, detected_rate or 72) or 72
-    else:
-        final_rate = rate
+    # Explicit rates must fit the same timing descriptor as detected rates.
+    final_rate = fit_edid_rate(w, h, rate or detected_rate or 72)
     return final_size, final_rate
 
 def dedicated_session():
@@ -744,8 +742,8 @@ def main():
     if dedicated_session() and os.getenv("TUX_RECOVER_WAYLAND") == "1":
         # The previous X server may still have a socket but no event loop.
         monitor = args.primary
-        args.size = args.size or "1920x1080"
-        args.rate = args.rate or 60
+        args.size, args.rate = resolve_display_mode(
+            args.size or "1920x1080", args.rate or 60, monitor)
     else:
         monitor = args.primary or launch_monitor()
         args.size, args.rate = resolve_display_mode(args.size, args.rate, monitor)
@@ -802,6 +800,53 @@ def tee_shell_log(pipe, path):
             with contextlib.suppress(OSError):
                 sys.stderr.buffer.write(line)
                 sys.stderr.buffer.flush()
+
+
+def desktop_scope():
+    """Ask the user manager for a larger share only during contention."""
+    uid = os.getuid()
+    if not uid or os.getenv("TUX_DESKTOP_SCOPE") == "0":
+        return False
+    try:
+        bus = Path(f"/run/user/{uid}/bus")
+        if not bus.is_socket() or not Path("/usr/bin/busctl").is_file():
+            return False
+        controllers = Path("/sys/fs/cgroup/cgroup.controllers").read_text().split()
+        pid = os.getpid()
+        unit = f"tuxintosh-desktop-{pid}-{secrets.token_hex(5)}.scope"
+        fields = [["PIDs", "au", "1", str(pid)], ["CollectMode", "s", "inactive-or-failed"]]
+        if "cpu" in controllers:
+            fields.append(["CPUWeight", "t", "150"])
+        if "memory" in controllers:
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                if line.startswith("MemTotal:"):
+                    low = min(int(line.split()[1]) * 1024 // 10, 1536 << 20)
+                    if low > 0:
+                        fields.append(["MemoryLow", "t", str(low)])
+                    break
+        if len(fields) == 2:
+            return False
+        # Only this worker moves. Its supervisor and the login session stay
+        # in place. The bridge can still move clients into separate scopes.
+        cmd = ["/usr/bin/busctl", f"--address=unix:path={bus}", "--timeout=750ms",
+               "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+               "org.freedesktop.systemd1.Manager", "StartTransientUnit",
+               "ssa(sv)a(sa(sv))", unit, "fail", str(len(fields)),
+               *(arg for field in fields for arg in field), "0"]
+        if subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, env={"PATH": "/usr/bin:/bin"},
+                          timeout=0.9).returncode:
+            return False
+        # Queued is not the same as joined. Bound the wait before forking.
+        deadline = time.monotonic() + 0.25
+        while time.monotonic() < deadline:
+            if any(line.startswith("0::") and line.endswith("/" + unit)
+                   for line in Path("/proc/self/cgroup").read_text().splitlines()):
+                return True
+            time.sleep(0.005)
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        pass
+    return False
 
 
 def run_desktop(args, monitor, lock, previous):
@@ -861,6 +906,10 @@ def run_desktop(args, monitor, lock, previous):
     signal.pthread_sigmask(signal.SIG_SETMASK, previous)
     gpu_lost = threading.Event()
     try:
+        if not (closing or args.display_only or args.software):
+            scoped = desktop_scope()
+            if args.diagnostic:
+                note(f"Desktop resource scope confirmed={int(scoped)}")
         if closing:
             return 1
         manager = HERE / "bin/linux-apps"

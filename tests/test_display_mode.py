@@ -61,6 +61,11 @@ class TestDisplayMode(unittest.TestCase):
             self.assertEqual(launcher.resolve_display_mode("1920x1080", None, "eDP-1"), ("1920x1080", 165))
             self.assertEqual(launcher.resolve_display_mode(None, 60, "eDP-1"), ("1920x1200", 60))
 
+    def test_explicit_refresh_still_fits_the_virtual_clock(self):
+        with patch.object(launcher, "detect_display_mode", side_effect=AssertionError):
+            self.assertEqual(launcher.resolve_display_mode("3840x2160", 144, None), ("3840x2160", 77))
+            self.assertEqual(launcher.resolve_display_mode("1920x1080", 72, None), ("1920x1080", 72))
+
     def test_parse_panel_size_validation(self):
         self.assertEqual(launcher.parse_panel_size("1920x1200"), "1920x1200")
         self.assertEqual(launcher.parse_panel_size("2560x1440"), "2560x1440")
