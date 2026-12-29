@@ -925,8 +925,6 @@ int main(int argc, char** argv) {
   // Apfelkern: let the ordinary Spotlight agent register after Finder.
   // A subsequent open event can then bring its search panel forward.
   kickstart(uid, "com.apple.Spotlight");
-  // The Apple capture service is hidden until SystemUIServer checks in.
-  kickstart(uid, "com.apple.SystemUIServer.agent");
   // Apfelkern: make the Linux application bundles visible to LaunchServices and Spotlight.
   start_linux_apps();
   register_disk_opener();

@@ -68,13 +68,21 @@ def set_nvidia_core_clocks(clock_range=None):
         return False
 
 
-def select_vulkan_icd(gpu_pref=None, nvidia_icd=NVIDIA_ICD, amd_icd=AMD_ICD):
-    """Select the Vulkan ICD for gpu-host (TUX_GPU=amd|nvidia|auto)."""
+def select_vulkan_icd(gpu_pref=None, nvidia_icd=NVIDIA_ICD, amd_icd=AMD_ICD, drm_drv=None):
+    """Select the Vulkan ICD for gpu-host (TUX_GPU=amd|nvidia|auto).
+
+    In 'auto' mode on hybrid AMD+NVIDIA laptops where amdgpu drives the active
+    display, prefer the AMD iGPU (RADV) for the unified-memory desktop shell so
+    the discrete NVIDIA GPU can stay idle/asleep on the normal power profile
+    and remain free for apps that explicitly offload to it.
+    """
     pref = (gpu_pref if gpu_pref is not None else os.environ.get("TUX_GPU", "")).strip().lower()
     if pref in ("amd", "radv", "igpu", "integrated"):
         return amd_icd, "AMD Radeon Vulkan (RADV)"
     if pref in ("nvidia", "nv", "dgpu", "discrete"):
         return nvidia_icd, "NVIDIA Vulkan"
+    if drm_drv == "amdgpu" and Path(amd_icd).is_file():
+        return amd_icd, "AMD Radeon Vulkan (RADV)"
     if Path(nvidia_icd).is_file():
         return nvidia_icd, "NVIDIA Vulkan"
     if Path(amd_icd).is_file():
@@ -84,12 +92,14 @@ def select_vulkan_icd(gpu_pref=None, nvidia_icd=NVIDIA_ICD, amd_icd=AMD_ICD):
 
 STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "apfelkern-metal"
 SCRATCH = STATE / "boot"
-# The shared Vulkan device faulted during ChatGPT startup after login.
-# Keep the desktop, ChatGPT's native window and Brave accelerated. This
-# build can use either the generic Aperitif helper or a dedicated GPU one.
+# The shared Vulkan device faulted during ChatGPT startup after login, and
+# Electron's Chromium Graphite/Dawn GPU helper can stall on Reims Metal.
+# Keep the desktop, native windows and browsers accelerated while letting
+# problematic Electron GPU helpers fall back cleanly to software rasterization.
 GPU_EXCLUDE = ("WallpaperAgent", "WallpaperAerialsExtension",
                "Codex (Aperitif)", "Codex (Aperitif GPU)",
-               "Codex (GPU)", "Codex (Service)")
+               "Codex (GPU)", "Codex (Service)",
+               "Discord Helper (GPU)")
 # System Settings spawns ~8 SwiftUI ExtensionKit .appex processes at once and
 # SIGKILLs them all on close, stalling WindowServer's shared Vulkan queue for
 # 100-237 ms. Excluding them keeps WindowServer on full Metal at 165 Hz while
@@ -188,6 +198,10 @@ def begin_gpu(addr, verbose, portal_dir=None, icd_path=None):
     env = dict(os.environ, HOME=str(home), XDG_CACHE_HOME=str(home / ".cache"),
                VK_DRIVER_FILES=icd, VK_ICD_FILENAMES=icd,
                REIMS_VGPU_LOG="info" if verbose else "warn")
+    if icd == AMD_ICD:
+        # Keep NVIDIA Optimus/Present implicit layers from waking the dGPU out of D3cold.
+        env["DISABLE_LAYER_NV_OPTIMUS_1"] = "1"
+        env["VK_LOADER_LAYERS_DISABLE"] = "VK_LAYER_NV_optimus,VK_LAYER_NV_present"
     if os.getenv("TUX_DEFAULT_HEAP") != "1":
         env.setdefault("MALLOC_ARENA_MAX", "8")
         env.setdefault("MALLOC_MMAP_THRESHOLD_", "262144")
@@ -594,6 +608,7 @@ def run_desktop(args, monitor, lock, previous):
         env.pop(key, None)
     if args.software:
         env["APFELKERN_SOFTWARE"] = "1"
+        drm_drv = display_drm_driver(monitor)
     else:
         env.pop("APFELKERN_SOFTWARE", None)
         drm_drv = display_drm_driver(monitor)
@@ -661,7 +676,7 @@ def run_desktop(args, monitor, lock, previous):
                     portal_dir = None
         if not (args.display_only or args.software):
             addr = "@apfelkern-" + secrets.token_hex(16)
-            icd_path, gpu_label = select_vulkan_icd()
+            icd_path, gpu_label = select_vulkan_icd(drm_drv=drm_drv)
             try:
                 if not Path(icd_path).is_file():
                     raise RuntimeError(f"{gpu_label} driver unavailable ({icd_path})")
@@ -671,14 +686,14 @@ def run_desktop(args, monitor, lock, previous):
             except (OSError, RuntimeError) as exc:
                 note(f"{exc}. Using the original display mode.")
             else:
-                # Keep NVIDIA VRAM out of 810 MHz P5 sleep during active desktop compositing;
-                # automatically restore Adaptive mode (0) when Tuxintosh exits.
-                if icd_path == NVIDIA_ICD and os.environ.get("TUX_POWERMIZER", "1") != "0":
+                # Respect the laptop's normal power profile (e.g. ROG Control Center) by default;
+                # NVIDIA PowerMizer / core-clock locks remain strictly opt-in via env vars.
+                if icd_path == NVIDIA_ICD and os.environ.get("TUX_POWERMIZER", "0") == "1":
                     if set_nvidia_powermizer(1):
                         resources.callback(set_nvidia_powermizer, 0)
                         note("NVIDIA PowerMizer set to Prefer Maximum Performance (auto-restores on exit).")
                 if icd_path == NVIDIA_ICD:
-                    clock_spec = os.environ.get("TUX_NVIDIA_CLOCKS", "2200,3090").strip()
+                    clock_spec = os.environ.get("TUX_NVIDIA_CLOCKS", "0").strip()
                     if clock_spec and clock_spec != "0":
                         if set_nvidia_core_clocks(clock_spec):
                             resources.callback(set_nvidia_core_clocks, None)
@@ -696,7 +711,7 @@ def run_desktop(args, monitor, lock, previous):
                     panel = pc["panel_identity"](monitor.replace("HDMI-A-", "HDMI-", 1) if monitor else None)
                     if panel:
                         cmd.extend(["--kernel-arg=--pc-monitor", "--kernel-arg=" + panel])
-                    card = pc["video_device"]()
+                    card = pc["video_device"]("amd" if icd_path == AMD_ICD else "nvidia")
                     if card:
                         cmd.extend(["--kernel-arg=--pc-vram", f"--kernel-arg={card[1]},{card[0]}"])
                 except (OSError, ValueError, RuntimeError, KeyError) as exc:

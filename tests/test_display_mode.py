@@ -71,6 +71,7 @@ class TestDisplayMode(unittest.TestCase):
     def test_wallpaper_aerials_excluded_from_metal(self):
         self.assertIn("WallpaperAgent", launcher.GPU_EXCLUDE)
         self.assertIn("WallpaperAerialsExtension", launcher.GPU_EXCLUDE)
+        self.assertIn("Discord Helper (GPU)", launcher.GPU_EXCLUDE)
         self.assertIn("/System/Applications/System Settings.app/", launcher.SETTINGS_GPU_EXCLUDE)
         self.assertIn("/System/Library/ExtensionKit/Extensions/", launcher.SETTINGS_GPU_EXCLUDE)
 
@@ -79,6 +80,9 @@ class TestDisplayMode(unittest.TestCase):
         self.assertEqual(launcher.select_vulkan_icd("igpu")[0], launcher.AMD_ICD)
         self.assertEqual(launcher.select_vulkan_icd("nvidia")[0], launcher.NVIDIA_ICD)
         self.assertEqual(launcher.select_vulkan_icd("dgpu")[0], launcher.NVIDIA_ICD)
+        with patch.object(launcher.Path, "is_file", return_value=True):
+            self.assertEqual(launcher.select_vulkan_icd("auto", drm_drv="amdgpu")[0], launcher.AMD_ICD)
+            self.assertEqual(launcher.select_vulkan_icd("auto", drm_drv="nvidia")[0], launcher.NVIDIA_ICD)
 
     def test_nvidia_powermizer_handles_missing_or_failing_binary(self):
         with patch.object(launcher.Path, "is_file", return_value=False):

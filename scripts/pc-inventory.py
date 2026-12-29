@@ -150,8 +150,28 @@ def panel_identity(monitor, drm=Path('/sys/class/drm')):
     return match[0] if len(match)==1 else None
 
 
-def video_device():
+def video_device(vendor="nvidia", drm=Path('/sys/class/drm')):
     """Only pair an unambiguous physical card with its Vulkan name."""
+    if vendor == "amd":
+        cards = []
+        try:
+            for entry in sorted(Path(drm).glob('card[0-9]*')):
+                if not re.fullmatch(r'card[0-9]+', entry.name):
+                    continue
+                dev = entry / 'device'
+                try:
+                    if (dev / 'vendor').read_text().strip().lower() != '0x1002':
+                        continue
+                    vram = int((dev / 'mem_info_vram_total').read_text().strip())
+                    gtt = int((dev / 'mem_info_gtt_total').read_text().strip())
+                except (OSError, ValueError):
+                    continue
+                total_mb = (vram + gtt) // (1024 * 1024)
+                if 0 < total_mb <= (1 << 22):
+                    cards.append(('AMD Radeon Graphics', total_mb))
+        except OSError:
+            return None
+        return cards[0] if len(cards) == 1 else None
     try:
         result=subprocess.check_output(['/usr/bin/nvidia-smi','--query-gpu=name,memory.total','--format=csv,noheader,nounits'],
                      text=True,stderr=subprocess.DEVNULL,timeout=2)
