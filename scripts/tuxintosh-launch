@@ -116,14 +116,14 @@ def select_vulkan_icd(gpu_pref=None, nvidia_icd=NVIDIA_ICD, amd_icd=AMD_ICD, drm
 
 STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "apfelkern-metal"
 SCRATCH = STATE / "boot"
-# The shared Vulkan device faulted during ChatGPT startup after login, and
-# Electron's Chromium Graphite/Dawn GPU helper can stall on Reims Metal.
-# Keep the desktop, native windows and browsers accelerated while letting
-# problematic Electron GPU helpers fall back cleanly to software rasterization.
+# The shared Vulkan device faulted during ChatGPT startup after login.
+# Keep the desktop, native windows and browsers accelerated.
 GPU_EXCLUDE = ("WallpaperAgent", "WallpaperAerialsExtension",
                "Codex (Aperitif)", "Codex (Aperitif GPU)",
-               "Codex (GPU)", "Codex (Service)",
-               "Discord Helper (GPU)")
+               "Codex (GPU)", "Codex (Service)")
+# Electron's Chromium Graphite/Dawn GPU helper stalled on AMD RADV; on NVIDIA
+# Vulkan keep Discord GPU-accelerated so its compositor and input stay responsive.
+AMD_GPU_EXCLUDE = ("Discord Helper (GPU)",)
 # System Settings spawns ~8 SwiftUI ExtensionKit .appex processes at once and
 # SIGKILLs them all on close, stalling WindowServer's shared Vulkan queue for
 # 100-237 ms. Excluding them keeps WindowServer on full Metal at 165 Hz while
@@ -798,6 +798,9 @@ def run_desktop(args, monitor, lock, previous):
                     cmd.append("--kernel-arg=--gpu-glass")
                 for name in GPU_EXCLUDE:
                     cmd.extend(["--kernel-arg=--gpu-not", "--kernel-arg=" + name])
+                if icd_path == AMD_ICD:
+                    for name in AMD_GPU_EXCLUDE:
+                        cmd.extend(["--kernel-arg=--gpu-not", "--kernel-arg=" + name])
                 if os.environ.get("TUX_SETTINGS_METAL", "0") != "1":
                     for prefix in SETTINGS_GPU_EXCLUDE:
                         cmd.extend(["--kernel-arg=--gpu-not", "--kernel-arg=" + prefix])

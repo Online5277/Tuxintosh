@@ -170,7 +170,7 @@ bool adopt(const char* from, const std::vector<uint8_t>& bytes) {
     return false;
   }
   if (r.region_size < kRgfxAllocationsOffset || (r.region_size & (r.region_size - 1)) != 0 ||
-      r.region_size > (4ull << 30)) {
+      r.region_size > (16ull << 30)) {
     logf("ikernel: %s: a region of %llu bytes", from, (unsigned long long)r.region_size);
     return false;
   }
@@ -509,7 +509,9 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
   if (generation != g_generation) return kIOReturnNotOpen;
   if (selector == kRgfxSelOpenContext) {
     // The window: the region's size of this process's addresses, nothing of it mapped yet.
-    if (!g_window) g_window = vm::allocate(g_record.region_size);
+    // Place >2 GiB sparse GPU windows above kHeapRangeHi (30 GiB) so the default and heap ranges stay clean.
+    const uint64_t hint = g_record.region_size > (2ull << 30) ? vm::kHeapRangeHi : vm::kAllocHint;
+    if (!g_window) g_window = vm::allocate(g_record.region_size, hint);
     if (!g_window) return kIOReturnNoMemory;
     if (out.size() > 4) {
       out[3] = g_window;
@@ -805,7 +807,8 @@ int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in
       }
       if (slot < 0) return kIOReturnNoResources;
       g_slot = slot;
-      g_window = vm::allocate(g_record.region_size);
+      const uint64_t hint = g_record.region_size > (2ull << 30) ? vm::kHeapRangeHi : vm::kAllocHint;
+      g_window = vm::allocate(g_record.region_size, hint);
       if (!g_window) {
         give_back();
         return kIOReturnNoMemory;

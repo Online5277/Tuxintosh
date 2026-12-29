@@ -176,6 +176,21 @@ constexpr uint64_t address_features(uint64_t offered, bool enable) {
         return kIOReturnSuccess;
       }
       case kRgfxAccelMethodResourceIds: {""",
+    (1882, 1882): """              uint64_t free_bytes = 0, max_free = 0, ctx_bytes = 0;
+              size_t ctx_blocks = 0;
+              for (const auto& [off, len] : free_) {
+                free_bytes += len;
+                if (len > max_free) max_free = len;
+              }
+              {
+                std::lock_guard<std::mutex> hold(lock_);
+                ctx_blocks = c.blocks.size();
+                for (const auto& [off, len] : c.blocks) ctx_bytes += len;
+              }
+              say("context %u: no room for a block of %llu bytes (free %llu MiB across %zu spans, max %llu MiB, ctx %zu blocks = %llu MiB)",
+                  c.context, (unsigned long long)bytes, (unsigned long long)(free_bytes >> 20),
+                  free_.size(), (unsigned long long)(max_free >> 20), ctx_blocks,
+                  (unsigned long long)(ctx_bytes >> 20));""",
     (1931, 1938): "        post(bytes_of(release), RGFX_EVT_COMPLETE, &reply);",
     (1991, 1992): "",
     (2032, 2032): "        if (span_count > 0) {",

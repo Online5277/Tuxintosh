@@ -71,7 +71,8 @@ class TestDisplayMode(unittest.TestCase):
     def test_wallpaper_aerials_excluded_from_metal(self):
         self.assertIn("WallpaperAgent", launcher.GPU_EXCLUDE)
         self.assertIn("WallpaperAerialsExtension", launcher.GPU_EXCLUDE)
-        self.assertIn("Discord Helper (GPU)", launcher.GPU_EXCLUDE)
+        self.assertNotIn("Discord Helper (GPU)", launcher.GPU_EXCLUDE)
+        self.assertIn("Discord Helper (GPU)", launcher.AMD_GPU_EXCLUDE)
         self.assertIn("/System/Applications/System Settings.app/", launcher.SETTINGS_GPU_EXCLUDE)
         self.assertIn("/System/Library/ExtensionKit/Extensions/", launcher.SETTINGS_GPU_EXCLUDE)
 

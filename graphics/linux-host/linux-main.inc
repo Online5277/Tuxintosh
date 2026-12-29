@@ -12,7 +12,7 @@ static int usage(int status) {
   fprintf(status ? stderr : stdout,
           "Usage: gpu-host [-v] [--trace] [--trace-draws] [--trace-pipelines]\n"
           "                [--no-batch] [--no-private-blocks] [--surface-ram MiB] SOCKET\n"
-          "Use a private path or @name for a Linux abstract socket. Default RAM 1024 MiB.\n");
+          "Use a private path or @name for a Linux abstract socket. Default RAM 4096 MiB.\n");
   return status;
 }
 

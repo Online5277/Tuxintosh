@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Display policy for the private login. Only the guest clock is synthesized."""
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -67,12 +68,26 @@ def select_outputs(rows, primary=None, secondary=None, single=False):
     return first, second
 
 
+def vrr_target_rate(hz):
+    """Cap high-refresh VRR outputs slightly below panel max (default 5 Hz, e.g. 165 -> 160 Hz)
+    so frames stay permanently inside the VRR window (zero tearing + minimal latency)."""
+    if hz < 120:
+        return hz
+    raw = os.environ.get("TUX_VRR_HEADROOM", "5").strip()
+    try:
+        headroom = max(0, min(20, int(raw)))
+    except ValueError:
+        headroom = 5
+    return max(60, hz - headroom)
+
+
 def arguments(screens):
     if not screens:
         return ["--size", "1920x1080", "--rate", "60"]
     first = screens[0]
+    rate = vrr_target_rate(min(s.hz for s in screens))
     args = ["--primary", first.name, "--size", f"{first.width}x{first.height}",
-            "--rate", str(min(s.hz for s in screens))]
+            "--rate", str(rate)]
     if len(screens) == 2:
         args.extend(["--secondary", screens[1].name])
     return args

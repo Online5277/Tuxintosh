@@ -57,10 +57,13 @@ class Cases(unittest.TestCase):
                          ["--primary", "DP-2", "--size", "1920x1080", "--rate", "60",
                           "--secondary", "HDMI-A-1"])
         self.assertEqual(displays.arguments(screens[:1])[-1], "75")
-        for w, h, hz, expected in ((1920, 1200, 164.87, 165), (3840, 2160, 144, 77),
-                                   (1280, 720, 360, 300)):
+        for w, h, hz, expected in ((1920, 1200, 164.87, 160), (3840, 2160, 144, 77),
+                                   (1280, 720, 360, 295)):
             s = displays.screen(monitor("eDP-1", width=w, height=h, refreshRate=hz))
             self.assertEqual(displays.arguments([s])[-3:], [f"{w}x{h}", "--rate", str(expected)])
+        with patch.dict(displays.os.environ, {"TUX_VRR_HEADROOM": "0"}):
+            s = displays.screen(monitor("eDP-1", width=1920, height=1200, refreshRate=164.87))
+            self.assertEqual(displays.arguments([s])[-3:], ["1920x1200", "--rate", "165"])
 
     def test_overrides(self):
         for options in (dict(secondary="DP-2"), dict(primary="HDMI-A-1"),
@@ -118,7 +121,7 @@ class Cases(unittest.TestCase):
                                    availableModes=["1920x1200@60.00Hz", "1920x1200@165.00Hz"])])
         ctl.side_effect = [low, low, "ok", high]
         self.assertEqual(layout.launch_args(False),
-                         ["--primary", "eDP-2", "--size", "1920x1200", "--rate", "165"])
+                         ["--primary", "eDP-2", "--size", "1920x1200", "--rate", "160"])
 
     def test_user_install_recovery_update_and_remove(self):
         root, old, dest = self.build("Current build"), self.build("Older build"), self.base / "local"
