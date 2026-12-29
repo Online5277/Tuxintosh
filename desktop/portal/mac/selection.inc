@@ -25,6 +25,7 @@ static NSInteger syncPendingBoard=-1;
 static BOOL syncInFlight=NO;
 static uint64_t lastSyncSeq=0;
 static double nextSyncPoll=0;
+static double nextBoardPoll=0;
 static struct timespec lastSyncMtime={0,0};
 static ino_t lastSyncIno=0;
 @interface TuxClipJob : NSObject
@@ -238,7 +239,7 @@ static BOOL pasteText(unsigned surface){
 static void pollSyncCopy(void){
     double now=CACurrentMediaTime();
     if(now<nextSyncPoll)return;
-    nextSyncPoll=now+0.04;
+    nextSyncPoll=now+0.08;
     char path[PATH_MAX];
     int n=snprintf(path,sizeof path,"%s/input/clip-sync",root.fileSystemRepresentation);
     if(n<0 || n>=(int)sizeof path)return;
@@ -276,6 +277,9 @@ static void pollSyncCopy(void){
 static void syncPasteboardToSurface(unsigned surface,NSWindow *owner,BOOL force){
     if(!surface || !owner || !NSApp.active || owner!=NSApp.keyWindow)return;
     if(currentClip || syncInFlight)return;
+    double now=CACurrentMediaTime();
+    if(!force && !syncPendingRetries && now<nextBoardPoll)return;
+    nextBoardPoll=now+0.10;
     NSPasteboard *board=NSPasteboard.generalPasteboard;
     NSInteger count=board.changeCount;
     if(!force && count==lastSyncedBoard && surface==lastSyncedSurface && !syncPendingRetries)return;

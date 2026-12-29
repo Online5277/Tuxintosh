@@ -80,7 +80,7 @@ class TestUsbVolumes(unittest.TestCase):
         self.assertEqual(usb_volumes._safe_label("Sneaky.app", "USB SanDisk"), "USB SanDisk")
         self.assertEqual(usb_volumes._safe_label("", "7F7A-C416"), "7F7A-C416")
 
-    def test_desktop_link_creation_cleanup_and_stale_pruning(self):
+    def test_desktop_dir_allocation_and_legacy_symlink_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             desktop = root / "Users" / "darwin" / "Desktop"
@@ -91,25 +91,19 @@ class TestUsbVolumes(unittest.TestCase):
             # Existing user file with same name is never overwritten.
             existing = desktop / "SanDisk"
             existing.write_text("user note")
-            link = mgr._create_desktop_link("SanDisk")
-            self.assertEqual(link, desktop / "SanDisk (USB)")
-            self.assertTrue(link.is_symlink())
-            self.assertEqual(os.readlink(link), "/Volumes/SanDisk")
+            allocated = mgr._alloc_dir(desktop, ["SanDisk", "SanDisk (USB)"])
+            self.assertEqual(allocated, desktop / "SanDisk (USB)")
+            self.assertTrue(allocated.is_dir())
             self.assertEqual(existing.read_text(), "user note")
+            allocated.rmdir()
 
-            # Removal only deletes matching symlinks.
-            mgr._remove_desktop_link(link, "/Volumes/Other")
-            self.assertTrue(link.is_symlink())
-            mgr._remove_desktop_link(link, "/Volumes/SanDisk")
-            self.assertFalse(link.exists())
-
-            # Stale broken symlink to /Volumes/* is pruned; valid user symlinks stay.
-            stale = desktop / "OldUSB"
-            os.symlink("/Volumes/OldUSB", stale)
+            # Legacy /Volumes/* symlink on Desktop is cleaned up while user symlinks stay.
+            legacy = desktop / "OldUSB"
+            os.symlink("/Volumes/OldUSB", legacy)
             keep = desktop / "UserLink"
             os.symlink("/Users/darwin/Documents", keep)
-            mgr._prune_stale_desktop_links()
-            self.assertFalse(stale.exists())
+            mgr._prune_stale_desktop_entries()
+            self.assertFalse(legacy.exists())
             self.assertTrue(keep.is_symlink())
 
 

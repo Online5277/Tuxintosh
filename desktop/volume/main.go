@@ -200,6 +200,7 @@ func run(args []string, output io.Writer) error {
 	socket := flags.String("events", "", "private datagram socket for index invalidations")
 	pid := flags.Int("pid", 0, "exited volume daemon PID for stale mount cleanup")
 	tag := flags.Int("tag", 0, "numeric Apfelkern removable USB volume tag")
+	noMarker := flags.Bool("no-marker", false, "omit user.apfelkern.usb-v1 volume marker (for Desktop mirror)")
 	projected := flags.String("path", "", "absolute projected path to resolve")
 	flags.Func("exclude", "absolute projected path to hide (repeatable)", func(p string) error {
 		exclusions = append(exclusions, p)
@@ -215,7 +216,7 @@ func run(args []string, output io.Writer) error {
 		return detachDead(*mount, *pid)
 	}
 	if args[0] == "usb" {
-		return serveUSB(*source, *mount, *tag, parent)
+		return serveUSB(*source, *mount, *tag, parent, !*noMarker)
 	}
 	if *source == "/" {
 		actual, err := os.UserHomeDir()

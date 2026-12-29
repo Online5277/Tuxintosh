@@ -191,6 +191,47 @@ def gpu_page_policy():
             note("Could not restore the launcher's page policy.")
 
 
+@contextlib.contextmanager
+def amd_gpu_performance_level(icd_path):
+    """Keep AMD iGPU DPM from downclocking to 800 MHz during 165 Hz frames.
+
+    Only activates when the user has write access to the amdgpu sysfs node
+    (e.g. via a video-group udev rule) and always restores the previous level
+    on exit. Set TUX_AMD_DPM=0 to opt out or TUX_AMD_DPM=peak for profile_peak.
+    """
+    mode = os.environ.get("TUX_AMD_DPM", "high").strip().lower()
+    if icd_path != AMD_ICD or mode in ("0", "off", "false", "auto", ""):
+        yield
+        return
+    target = "profile_peak" if mode in ("peak", "profile_peak") else "high"
+    saved = []
+    for card in sorted(Path("/sys/class/drm").glob("card[0-9]*/device")):
+        try:
+            drv = (card / "driver").resolve().name
+        except OSError:
+            continue
+        if drv != "amdgpu":
+            continue
+        node = card / "power_dpm_force_performance_level"
+        if not node.is_file() or not os.access(node, os.W_OK):
+            continue
+        try:
+            prev = node.read_text(encoding="ascii").strip()
+            if prev != target:
+                node.write_text(target + "\n", encoding="ascii")
+                saved.append((node, prev or "auto"))
+        except OSError:
+            pass
+    if saved:
+        note(f"AMD Radeon DPM set to {target} (auto-restores on exit).")
+    try:
+        yield
+    finally:
+        for node, prev in saved:
+            with contextlib.suppress(OSError):
+                node.write_text(prev + "\n", encoding="ascii")
+
+
 def begin_gpu(addr, verbose, portal_dir=None, icd_path=None):
     icd = icd_path or select_vulkan_icd()[0]
     home = STATE / "driver"
@@ -731,6 +772,7 @@ def run_desktop(args, monitor, lock, previous):
                     for prefix in SETTINGS_GPU_EXCLUDE:
                         cmd.extend(["--kernel-arg=--gpu-not", "--kernel-arg=" + prefix])
                 note(f"Metal via Reims and {gpu_label} is ready. Metal excluded for ChatGPT graphics helpers.")
+                resources.enter_context(amd_gpu_performance_level(icd_path))
                 if portal_dir is not None and manager.is_file():
                     if os.environ.get("TUX_LINUX_FILES","1")!="0":
                         try:

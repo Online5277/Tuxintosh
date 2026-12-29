@@ -35,11 +35,22 @@ type usbNode struct {
 	marker string
 }
 
+var _ = (fs.NodeGetattrer)((*usbNode)(nil))
 var _ = (fs.NodeGetxattrer)((*usbNode)(nil))
 var _ = (fs.NodeSetxattrer)((*usbNode)(nil))
 var _ = (fs.NodeRemovexattrer)((*usbNode)(nil))
 var _ = (fs.NodeListxattrer)((*usbNode)(nil))
 var _ = (fs.NodeSetattrer)((*usbNode)(nil))
+
+func (n *usbNode) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	errno := n.LoopbackNode.Getattr(ctx, f, out)
+	// go-fuse leaves root out.Ino == 0 unless overridden; macOS Finder,
+	// IconServices, and NSOpenPanel treat inode 0 as an invalid/deleted node.
+	if errno == 0 && out.Ino == 0 {
+		out.Ino = 1
+	}
+	return errno
+}
 
 func copyAttr(val, dest []byte) (uint32, syscall.Errno) {
 	n := uint32(len(val))
@@ -144,7 +155,7 @@ func detachUsb(mount, fsname string) {
 	_ = exec.Command("/usr/bin/fusermount3", "-uz", "--", mount).Run()
 }
 
-func serveUSB(source, mount string, tag, parent int) error {
+func serveUSB(source, mount string, tag, parent int, withMarker bool) error {
 	if !validPath(source) || !validPath(mount) || tag < 100 || tag > 0xffffff {
 		return syscall.EINVAL
 	}
@@ -155,7 +166,10 @@ func serveUSB(source, mount string, tag, parent int) error {
 	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
 		return syscall.ENOTDIR
 	}
-	marker := fmt.Sprintf("usb-%d", tag)
+	marker := ""
+	if withMarker {
+		marker = fmt.Sprintf("usb-%d", tag)
+	}
 	rootData := &fs.LoopbackRoot{
 		Path: source,
 		Dev:  st.Dev,
@@ -175,10 +189,15 @@ func serveUSB(source, mount string, tag, parent int) error {
 
 	fsname := fmt.Sprintf("apfelusb-%d", tag)
 	ttl := 200 * time.Millisecond
+	rootIno := uint64(st.Ino)
+	if rootIno == 0 {
+		rootIno = 1
+	}
 	opts := &fs.Options{
 		NullPermissions: true,
 		EntryTimeout:    &ttl,
 		AttrTimeout:     &ttl,
+		RootStableAttr:  &fs.StableAttr{Ino: rootIno, Gen: 1},
 		MountOptions: fuse.MountOptions{
 			FsName:      fsname,
 			Name:        "apfelusb",

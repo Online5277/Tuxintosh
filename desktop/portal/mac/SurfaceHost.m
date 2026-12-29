@@ -189,9 +189,13 @@ static void input(unsigned key, const char *fmt, ...) {
         else {if(fd>=0)close(fd);pipefd=-2;}
     }
     if(pipefd>=0){
-        ssize_t sent;
-        do{sent=write(pipefd,line,n);}while(sent<0 && errno==EINTR);
-        if(sent==n){++packet;return;}
+        ssize_t sent=-1;
+        for(int tries=0;tries<6;++tries){
+            do{sent=write(pipefd,line,n);}while(sent<0 && errno==EINTR);
+            if(sent==n){++packet;return;}
+            if(sent<0 && errno==EAGAIN){usleep(200);continue;}
+            break;
+        }
         close(pipefd);pipefd=-2;
     }
     snprintf(tmp,sizeof tmp,"%s/input/.event-%d",root.fileSystemRepresentation,getpid());
@@ -396,7 +400,13 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     return [self bufferPoint:e.locationInWindow];
 }
 - (void)button:(NSEvent *)e down:(int)d {
-    if(d)[self syncModifiers:e.modifierFlags edge:0];
+    if(d){
+        if(!_popup && !_subsurface && _shell && !_shell.isKeyWindow){
+            [_shell makeKeyAndOrderFront:nil];
+            input(_key,"focus 1");
+        }
+        [self syncModifiers:e.modifierFlags edge:0];
+    }
     NSPoint p=[self point:e]; input(_key,"button %d %d %d %d",272+(int)MIN(4,e.buttonNumber),d,(int)p.x,(int)p.y);
 }
 - (void)mouseDown:(NSEvent *)e {
@@ -419,6 +429,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
 - (void)otherMouseUp:(NSEvent *)e {[self button:e down:0];}
 - (void)mouseMoved:(NSEvent *)e {NSPoint p=[self point:e];input(_key,"move %d %d",(int)p.x,(int)p.y);}
 - (void)mouseDragged:(NSEvent *)e {
+    if(resizeEdges && !(NSEvent.pressedMouseButtons&1)){resizeEdges=0;downEvent=nil;}
     if(!resizeEdges){[self mouseMoved:e];return;}
     NSRect f=initialFrame;
     NSPoint p=NSEvent.mouseLocation;CGFloat dx=p.x-initialPointer.x,dy=p.y-initialPointer.y;
@@ -671,6 +682,8 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     }else if(!owner && _shell.parentWindow)[_shell.parentWindow removeChildWindow:_shell];
     if(_popup){
         if(!owner)return;
+        passThrough=[d[@"pass_through"] boolValue];
+        _shell.ignoresMouseEvents=passThrough;
         NSRect parent=[owner.shell contentRectForFrameRect:owner.shell.frame];
         NSRect frame=NSMakeRect(NSMinX(parent)+[d[@"x"] doubleValue],
             NSMaxY(parent)-[d[@"y"] doubleValue]-size.height,size.width,size.height);
@@ -979,7 +992,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
                st.st_mtimespec.tv_sec==lastChange.tv_sec &&
                st.st_mtimespec.tv_nsec==lastChange.tv_nsec)return;
             lastChange=st.st_mtimespec;
-            nextScan=now+0.025;
+            nextScan=now+0.25;
         }
     }
     retry=NO;

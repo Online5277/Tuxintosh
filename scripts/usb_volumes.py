@@ -1,15 +1,13 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Auto-mount removable USB filesystems via udisks2 and bridge them into macOS /Volumes."""
+"""Auto-mount removable USB filesystems via udisks2 and bridge them into macOS /Volumes and ~/Desktop."""
 import contextlib
 import json
 import os
 from pathlib import Path
 import re
 import select
-import stat
 import subprocess
-import sys
 import time
 
 MOUNTABLE_FS = frozenset({
@@ -116,7 +114,13 @@ def udisks_unmount(dev, force=False):
 
 
 class UsbVolumes:
-    """Auto-mount removable USB partitions and bridge them into guest /Volumes."""
+    """Auto-mount removable USB partitions and bridge them into /Volumes and ~/Desktop.
+
+    Each USB drive is mounted as a real FUSE directory at /Volumes/<Name> AND mirrored
+    as a real FUSE directory (without duplicate volume marker) at ~/Desktop/<Name> so
+    macOS Finder shows a proper folder icon and NSOpenPanel dialogs (e.g. KeePassXC)
+    can browse and save directly into the USB drive.
+    """
 
     def __init__(self, root, volume_bin):
         self.root = Path(root).resolve(strict=True)
@@ -129,56 +133,6 @@ class UsbVolumes:
         self.next_tag = 800001
         self.last_scan = 0.0
         self._pruned_stale = False
-
-    def _create_desktop_link(self, vol_name):
-        if not self.desktop.is_dir():
-            return None
-        target = f"/Volumes/{vol_name}"
-        candidates = [vol_name, f"{vol_name} (USB)"] + [
-            f"{vol_name} (USB {idx})" for idx in range(2, 20)
-        ]
-        for cand in candidates:
-            link = self.desktop / cand
-            try:
-                if link.is_symlink():
-                    if os.readlink(link) == target:
-                        return link
-                    continue
-                if link.exists():
-                    continue
-                os.symlink(target, link)
-                return link
-            except OSError:
-                continue
-        return None
-
-    @staticmethod
-    def _remove_desktop_link(link, target_mount):
-        if not link:
-            return
-        with contextlib.suppress(OSError):
-            if link.is_symlink() and os.readlink(link) == target_mount:
-                link.unlink()
-
-    def _prune_stale_desktop_links(self):
-        if self._pruned_stale or not self.desktop.is_dir():
-            return
-        self._pruned_stale = True
-        live_mounts = {item["mount"] for item in self.live.values()}
-        with contextlib.suppress(OSError):
-            for entry in self.desktop.iterdir():
-                if not entry.is_symlink():
-                    continue
-                try:
-                    target = os.readlink(entry)
-                except OSError:
-                    continue
-                if not target.startswith("/Volumes/") or target in live_mounts:
-                    continue
-                host_target = self.root / target.lstrip("/")
-                if not host_target.exists():
-                    with contextlib.suppress(OSError):
-                        entry.unlink()
 
     def available(self):
         return (self.volume_bin.is_file() and os.access(self.volume_bin, os.X_OK)
@@ -204,6 +158,8 @@ class UsbVolumes:
 
     @staticmethod
     def _stop_worker(worker):
+        if worker is None:
+            return
         if worker.poll() is None:
             worker.terminate()
             try:
@@ -215,9 +171,26 @@ class UsbVolumes:
             if worker.stdout:
                 worker.stdout.close()
 
-    def _teardown_bridge(self, item, lazy=False):
-        point = item["path"]
-        tag = item["tag"]
+    def _prune_stale_desktop_entries(self):
+        if self._pruned_stale or not self.desktop.is_dir():
+            return
+        self._pruned_stale = True
+        with contextlib.suppress(OSError):
+            for entry in self.desktop.iterdir():
+                if not entry.is_symlink():
+                    continue
+                try:
+                    target = os.readlink(entry)
+                except OSError:
+                    continue
+                if target.startswith("/Volumes/"):
+                    with contextlib.suppress(OSError):
+                        entry.unlink()
+
+    def _unmount_endpoint(self, point, tag, worker, lazy=False):
+        if point is None:
+            self._stop_worker(worker)
+            return True
         for pause in ((0,) if lazy else (0, 0.05, 0.15)):
             if pause:
                 time.sleep(pause)
@@ -230,50 +203,98 @@ class UsbVolumes:
             )
         if not lazy and self._mount_active(point, tag):
             return False
-        self._stop_worker(item["worker"])
-        self._remove_desktop_link(item.get("desktop_link"), item.get("mount"))
+        self._stop_worker(worker)
         with contextlib.suppress(OSError):
             if point.exists() and not self._mount_active(point, tag):
                 point.rmdir()
         return True
+
+    def _teardown_bridge(self, item, lazy=False):
+        ok_desk = True
+        if item.get("desktop_path") is not None:
+            ok_desk = self._unmount_endpoint(
+                item["desktop_path"], item["desktop_tag"], item.get("desktop_worker"), lazy=lazy
+            )
+        ok_vol = self._unmount_endpoint(item["path"], item["tag"], item["worker"], lazy=lazy)
+        return ok_vol and ok_desk
+
+    def _spawn_fuse(self, host_mount, point, tag, no_marker=False):
+        cmd = [
+            str(self.volume_bin), "usb",
+            "--source", host_mount,
+            "--mount", str(point),
+            "--tag", str(tag),
+        ]
+        if no_marker:
+            cmd.append("--no-marker")
+        worker = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            bufsize=0,
+        )
+        ready = (select.select([worker.stdout], [], [], 5.0)[0]
+                 and worker.stdout.readline(64) == b"READY\n"
+                 and self._mount_active(point, tag))
+        if not ready:
+            self._stop_worker(worker)
+            if self._mount_active(point, tag):
+                subprocess.run([FUSERMOUNT3, "-uz", "--", str(point)],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=4)
+            return None
+        return worker
+
+    def _alloc_dir(self, parent, candidates):
+        for cand in candidates:
+            target = parent / cand
+            # Clean up any legacy symlink left on Desktop pointing to /Volumes/.
+            if parent == self.desktop and target.is_symlink():
+                with contextlib.suppress(OSError):
+                    if os.readlink(target).startswith("/Volumes/"):
+                        target.unlink()
+            try:
+                target.mkdir(mode=0o755)
+                return target
+            except FileExistsError:
+                continue
+            except OSError:
+                return None
+        return None
 
     def _bridge(self, key, info, host_mount):
         if not self.available():
             return
         self.vols.mkdir(mode=0o755, exist_ok=True)
         base_name = _safe_label(info["label"], info["model"] or info["uuid"] or info["name"])
-        point = None
-        for idx in range(50):
-            cand = base_name if idx == 0 else f"{base_name} {idx + 1}"
-            target = self.vols / cand
-            try:
-                target.mkdir(mode=0o755)
-                point = target
-                break
-            except FileExistsError:
-                continue
-            except OSError:
-                return
+        vol_candidates = [base_name] + [f"{base_name} {idx}" for idx in range(2, 51)]
+        point = self._alloc_dir(self.vols, vol_candidates)
         if point is None:
             return
         self.next_tag += 1
         tag = self.next_tag
         worker = None
+        desktop_path = None
+        desktop_tag = None
+        desktop_worker = None
         try:
-            worker = subprocess.Popen(
-                [str(self.volume_bin), "usb",
-                 "--source", host_mount,
-                 "--mount", str(point),
-                 "--tag", str(tag)],
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                bufsize=0,
-            )
-            ready = (select.select([worker.stdout], [], [], 5.0)[0]
-                     and worker.stdout.readline(64) == b"READY\n"
-                     and self._mount_active(point, tag))
-            if not ready:
+            worker = self._spawn_fuse(host_mount, point, tag, no_marker=False)
+            if worker is None:
                 raise RuntimeError("usb bridge not ready")
-            desktop_link = self._create_desktop_link(point.name)
+            if self.desktop.is_dir():
+                desk_candidates = [point.name, f"{point.name} (USB)"] + [
+                    f"{point.name} (USB {idx})" for idx in range(2, 20)
+                ]
+                desktop_path = self._alloc_dir(self.desktop, desk_candidates)
+                if desktop_path is not None:
+                    self.next_tag += 1
+                    desktop_tag = self.next_tag
+                    desktop_worker = self._spawn_fuse(
+                        host_mount, desktop_path, desktop_tag, no_marker=True
+                    )
+                    if desktop_worker is None:
+                        with contextlib.suppress(OSError):
+                            desktop_path.rmdir()
+                        desktop_path = None
+                        desktop_tag = None
             item = {
                 "key": key,
                 "dev": info["dev"],
@@ -282,21 +303,19 @@ class UsbVolumes:
                 "guest_dev": f"/dev/disk{tag}",
                 "mount": f"/Volumes/{point.name}",
                 "path": point,
-                "desktop_link": desktop_link,
                 "worker": worker,
+                "desktop_path": desktop_path,
+                "desktop_tag": desktop_tag,
+                "desktop_worker": desktop_worker,
             }
             self.live[key] = item
-            print(f"Apfelkern USB volume mounted: {info['dev']} -> {item['mount']} ({host_mount})",
+            extra = f" + Desktop/{desktop_path.name}" if desktop_path else ""
+            print(f"Apfelkern USB volume mounted: {info['dev']} -> {item['mount']}{extra} ({host_mount})",
                   flush=True)
         except Exception:
-            if worker is not None:
-                self._stop_worker(worker)
-            if self._mount_active(point, tag):
-                subprocess.run([FUSERMOUNT3, "-uz", "--", str(point)],
-                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, timeout=4)
-            with contextlib.suppress(OSError):
-                point.rmdir()
+            if desktop_path is not None:
+                self._unmount_endpoint(desktop_path, desktop_tag, desktop_worker, lazy=True)
+            self._unmount_endpoint(point, tag, worker, lazy=True)
             self.failed[key] = time.monotonic() + 10.0
 
     def sync(self, force=False):
@@ -304,7 +323,7 @@ class UsbVolumes:
         if not force and now - self.last_scan < 1.2:
             return
         self.last_scan = now
-        self._prune_stale_desktop_links()
+        self._prune_stale_desktop_entries()
         parts = discover_usb_partitions()
         present = {}
         for info in parts:
@@ -345,7 +364,6 @@ class UsbVolumes:
                 if mounted_at:
                     host_mount = mounted_at
                 else:
-                    # Re-query lsblk to get the exact mountpoint udisks2 chose.
                     refreshed = {
                         (p["dev"], p["uuid"]): p for p in discover_usb_partitions()
                     }.get(key)

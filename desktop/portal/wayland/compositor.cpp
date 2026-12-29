@@ -813,6 +813,7 @@ struct Portal : QObject {
             auto offset=w.popup->configuredGeometry().topLeft()-geom.topLeft();
             if(owner && windows.at(owner).xdg)offset+=windows.at(owner).xdg->windowGeometry().topLeft();
             obj["x"]=offset.x();obj["y"]=offset.y();
+            obj["pass_through"]=QWaylandSurfacePrivate::get(w.surface)->inputRegion.isEmpty();
         }
         if(!publish(bridge,w.prefix+".json",QJsonDocument(obj).toJson(QJsonDocument::Compact))){
             unlinkat(bridge,(w.prefix+".bgra").constData(),0);stopping=2;return;
@@ -951,9 +952,12 @@ struct Portal : QObject {
             n[2]>=-maxTurn && n[2]<=maxTurn && n[3]>=-maxTurn && n[3]<=maxTurn && (n[2] || n[3]);
         if((!move && !button && !scroll) || w.size.isEmpty())return;
         const int x=n[move?2:4],y=n[move?3:5];
-        if(pointer.captured() && mouse!=w.id &&
-           (!windows.count(mouse) || root(mouse)!=root(w.id)))return;
         const bool press=button && n[3];
+        if(pointer.captured() && mouse!=w.id &&
+           (!windows.count(mouse) || root(mouse)!=root(w.id))){
+            if(!windows.count(mouse) || keyboard!=root(mouse))pointer.focus(0,nullptr,{});
+            else return;
+        }
         // A second down of a held button or a fresh press during an active drag
         // indicates a missing release (menu, tab detach, popup or external picker).
         // Repair the old grab before routing this event so input never freezes.
@@ -1007,7 +1011,7 @@ struct Portal : QObject {
     }
     void readEvents(){
         if(fifo<0)return;
-        for(int i=0;i<16;++i){
+        for(int i=0;i<256;++i){
             char buf[4096];
             auto n=read(fifo,buf,sizeof(buf));if(n<=0)return;
             lines.append(buf,n);
