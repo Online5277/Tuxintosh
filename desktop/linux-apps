@@ -967,12 +967,20 @@ def wayland_argv(app, argv):
         out.append(arg)
     if chromium and not seen:
         out.append("--ozone-platform=wayland")
-    if chromium and not any("WaylandWindowDecorations" in option for option in out):
-        for idx,option in enumerate(out):
-            if option.startswith("--enable-features="):
-                out[idx]=option+",WaylandWindowDecorations"
-                break
-        else:out.append("--enable-features=WaylandWindowDecorations")
+    if chromium:
+        if not any(a == "--disable-gpu" or a == "--disable-gpu-rasterization" or a == "--enable-gpu-rasterization" for a in out):
+            out.append("--enable-gpu-rasterization")
+        if not any(a == "--disable-gpu" or a == "--disable-zero-copy" or a == "--enable-zero-copy" for a in out):
+            out.append("--enable-zero-copy")
+        wanted_features = ("WaylandWindowDecorations", "VaapiVideoDecodeLinuxGL", "AcceleratedVideoDecodeLinuxGL")
+        feat_idx = next((i for i, a in enumerate(out) if a.startswith("--enable-features=")), None)
+        if feat_idx is not None:
+            existing = set(out[feat_idx].split("=", 1)[1].split(","))
+            add = [f for f in wanted_features if f not in existing]
+            if add:
+                out[feat_idx] = out[feat_idx] + "," + ",".join(add)
+        else:
+            out.append("--enable-features=" + ",".join(wanted_features))
     return out
 
 

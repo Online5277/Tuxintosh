@@ -182,7 +182,7 @@ struct Broker:GPU{
                 if(f.session!=r.session || f.id!=r.id || f.seq!=r.seq)continue;
                 if(done){
                     if(it->consumer!=sock)return false;
-                    release(*it);leases.erase(it);return false;
+                    release(*it);leases.erase(it);return true;
                 }
                 if(it->consumer>=0 && it->consumer!=sock)return false;
                 if(raw){

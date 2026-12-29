@@ -7,7 +7,7 @@
 // receiving Vulkan device. No staging VkBuffer, CPU map or format conversion.
 // Keep the receiver's texture and Metal sampling pipeline unchanged.
 static bool directCopy(VkDevice d,PFN_vkGetDeviceProcAddr gdp,VkCommandBuffer cmd,
-                       VkImage dest,VkImageLayout layout,uint32_t family,
+                       VkImage dest,VkImageLayout layout,uint32_t family,uint32_t app,
                        const Response& f,int& fd,int& channel){
     if((f.type!=DRM_FORMAT_XRGB8888 && f.type!=DRM_FORMAT_ARGB8888) ||
        f.hi<4*f.w || f.hi>262144 || f.modifier==DRM_FORMAT_MOD_INVALID || family==VK_QUEUE_FAMILY_IGNORED)return false;
@@ -59,7 +59,7 @@ static bool directCopy(VkDevice d,PFN_vkGetDeviceProcAddr gdp,VkCommandBuffer cm
     std::swap(bar.srcAccessMask,bar.dstAccessMask);std::swap(bar.oldLayout,bar.newLayout);
     std::swap(bar.srcQueueFamilyIndex,bar.dstQueueFamilyIndex);
     CmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,0,0,nullptr,0,nullptr,1,&bar);
-    cur->lease=std::exchange(channel,-1);cur->done={{'D','O','N','2'},f.session,f.id,f.seq};
+    cur->app=app;cur->lease=std::exchange(channel,-1);cur->done={{'D','O','N','2'},f.session,f.id,f.seq};
     retain(d,gdp,cmd,cur);
     return true;
 }

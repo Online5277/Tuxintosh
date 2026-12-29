@@ -20,6 +20,7 @@ struct Import {
     PFN_vkDestroyBuffer destroy{};
     PFN_vkDestroyImage destroyImage{};
     PFN_vkFreeMemory freeMem{};
+    uint32_t app{};
     int lease=-1;
     Request done{};
     explicit Import(VkDevice d):dev(d){}
@@ -27,7 +28,11 @@ struct Import {
         if(buffer)destroy(dev,buffer,nullptr);
         if(image)destroyImage(dev,image,nullptr);
         if(memory)freeMem(dev,memory,nullptr);
-        if(lease>=0){(void)send(lease,&done,sizeof done,MSG_NOSIGNAL|MSG_DONTWAIT);close(lease);}
+        if(lease>=0){
+            bool sent=send(lease,&done,sizeof done,MSG_NOSIGNAL|MSG_DONTWAIT)==sizeof done;
+            if(sent && app)portal_return_socket(app,lease);
+            else close(lease);
+        }
     }
 };
 using Upload=std::shared_ptr<Import>;

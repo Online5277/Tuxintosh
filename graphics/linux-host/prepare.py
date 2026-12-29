@@ -40,7 +40,21 @@ constexpr uint64_t address_features(uint64_t offered, bool enable) {
                                                      : RGFX_FEATURE_MANAGED_AT_OFFSET);
 }""",
     (396, 416): "class Host {\n public:\n  bool start(uint64_t surface_ram_bytes) {",
-    (431, 436): """      } else {
+    (422, 436): """      // Seal surface RAM against shrink/grow so Linux /dev/udmabuf can import
+      // IOSurfaces zero-copy in place on AMD RADV (eliminating staged downloads).
+      ram_fd_ = static_cast<int>(syscall(SYS_memfd_create, "idroid-surfaces",
+                                         MFD_CLOEXEC | MFD_ALLOW_SEALING));
+      void* at = MAP_FAILED;
+      if (ram_fd_ >= 0 && ftruncate(ram_fd_, static_cast<off_t>(surface_ram_bytes)) == 0) {
+        (void)fcntl(ram_fd_, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW);
+        at = mmap(nullptr, surface_ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, ram_fd_, 0);
+      }
+      if (at == MAP_FAILED) {
+        say("no surface RAM of %llu MiB (%s): surfaces are copied", (unsigned long long)(surface_ram_bytes >> 20),
+            strerror(errno));
+        if (ram_fd_ >= 0) close(ram_fd_);
+        ram_fd_ = -1;
+      } else {
 #ifdef MADV_HUGEPAGE
         madvise(at, surface_ram_bytes, MADV_HUGEPAGE);
 #endif
