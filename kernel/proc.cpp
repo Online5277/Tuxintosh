@@ -796,7 +796,7 @@ int task_of_pid(int32_t pid) {
     // Tiered Linux nice scheduling inside the guest so heavy macOS app launches
     // (e.g. Discord/Electron helpers) and background indexers never preempt
     // WindowServer, HID input, CoreAudio, or Linux SurfaceHost presentation.
-    const std::string_view full_sv(path_buf);
+    // Keep interactive ExtensionKit UI panes (e.g. System Settings .appex) at 0.
     const std::string_view base_sv(name);
     int target_nice = 0;
     if (base_sv == "WindowServer" || base_sv == "hidd" || base_sv == "coreaudiod" ||
@@ -811,7 +811,7 @@ int task_of_pid(int32_t pid) {
                base_sv == "corespotlightservice" || base_sv == "iconservicesagent" ||
                base_sv == "iconservicesd" || base_sv == "backupd" ||
                base_sv == "photoanalysisd" || base_sv == "mediaanalysisd" ||
-               full_sv.find(".appex/") != std::string_view::npos) {
+               base_sv == "WallpaperAerialsExtension") {
       target_nice = 8;
     }
     if (target_nice < 0) {

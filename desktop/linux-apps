@@ -385,9 +385,9 @@ def place_app(client, high):
     except OSError:
         controllers = set()
     if "cpu" in controllers:
-        props.append(("CPUWeight", "t", "60"))
+        props.append(("CPUWeight", "t", "80"))
     if "io" in controllers:
-        props.append(("IOWeight", "t", "60"))
+        props.append(("IOWeight", "t", "80"))
     fields = [item for prop in props for item in prop]
     try:
         manager = ["/usr/bin/busctl", f"--address=unix:path=/run/user/{os.getuid()}/bus",

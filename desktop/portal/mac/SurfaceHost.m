@@ -859,7 +859,9 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
             }
             BOOL full=(frameCrop.size.width<=0 || frameCrop.size.height<=0 ||
                       NSEqualRects(frameCrop,NSMakeRect(0,0,w,h)));
-            BOOL sample=pipeline && (token || frameOpaque || !full);
+            BOOL directBlit=(token!=0 && full && (!frameOpaque || metal.opaque) &&
+                             w==target.width && h==target.height);
+            BOOL sample=pipeline && !directBlit && (token || frameOpaque || !full);
             // On unified-memory GPUs (e.g. AMD Radeon iGPUs), reims-vgpu lays a single-mip
             // 2D Managed texture directly over its CPU buffer, so replaceRegion: never issues
             // a Vulkan staging copy for the portal layer to intercept. Requesting 2 mip levels
@@ -882,10 +884,10 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
                            0xbfb32ca1,0x90d91277,_session,_key};
                 [source[slot] replaceRegion:MTLRegionMake2D(0,0,16,1) mipmapLevel:0 withBytes:msg bytesPerRow:sizeof msg];
                 if(frames<3)fprintf(stderr,"gpu texture app=%u seq=%u\n",pid,token);
-                if(!pipeline) {
-                    id<MTLBlitCommandEncoder> fallback=[cmd blitCommandEncoder];
-                    [fallback copyFromTexture:source[slot] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(w,h,1) toTexture:target destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
-                    [fallback endEncoding];
+                if(directBlit || !pipeline) {
+                    id<MTLBlitCommandEncoder> blit=[cmd blitCommandEncoder];
+                    [blit copyFromTexture:source[slot] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(w,h,1) toTexture:target destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+                    [blit endEncoding];
                 }
             } else {
                 id<MTLBlitCommandEncoder> enc=[cmd blitCommandEncoder];
@@ -948,6 +950,34 @@ static BOOL sameStructuralMeta(NSDictionary *a, NSDictionary *b) {
         id va=a[k],vb=b[k];
         if(va!=vb && ![va isEqual:vb])return NO;
     }
+    return YES;
+}
+// Zero-allocation steady-state DMA metadata check: if `curr` differs from `prev`
+// only in the integer digits of `"seq":NNNN`, extract the new sequence number in
+// pure C without invoking NSJSONSerialization or allocating NSDictionary/NSString.
+static BOOL fastSameMetaExtractSeq(NSData *prev, NSData *curr, long long *outSeq) {
+    if(!prev || !curr)return NO;
+    const char *a=(const char *)prev.bytes,*b=(const char *)curr.bytes;
+    size_t la=prev.length,lb=curr.length;
+    static const char needle[]="\"seq\":";
+    const size_t nlen=sizeof(needle)-1;
+    if(la<nlen+1 || lb<nlen+1)return NO;
+    const char *pa=(const char *)memmem(a,la,needle,nlen);
+    if(!pa)return NO;
+    size_t prefix=(size_t)(pa-a)+nlen;
+    if(lb<prefix+1 || memcmp(a,b,prefix)!=0)return NO;
+    size_t ia=prefix,ib=prefix;
+    while(ia<la && a[ia]>='0' && a[ia]<='9')ia++;
+    long long seq=0;
+    while(ib<lb && b[ib]>='0' && b[ib]<='9'){
+        if(seq>UINT32_MAX)return NO;
+        seq=seq*10+(b[ib]-'0');
+        ib++;
+    }
+    if(ia==prefix || ib==prefix)return NO;
+    if(la-ia!=lb-ib)return NO;
+    if(memcmp(a+ia,b+ib,la-ia)!=0)return NO;
+    *outSeq=seq;
     return YES;
 }
 @interface Host : NSObject <NSApplicationDelegate> {
@@ -1135,15 +1165,29 @@ static BOOL sameStructuralMeta(NSDictionary *a, NSDictionary *b) {
                     NSString *file=[NSString stringWithFormat:@"win-%u.json",only.key];
                     NSString *path=[root stringByAppendingPathComponent:file];
                     struct stat wst;
-                    if(!stat(path.fileSystemRepresentation,&wst) &&
-                       wst.st_mtimespec.tv_sec==st.st_mtimespec.tv_sec &&
-                       wst.st_mtimespec.tv_nsec==st.st_mtimespec.tv_nsec){
+                    if(!stat(path.fileSystemRepresentation,&wst)){
                         if(wst.st_ino==singleWinIno && only.metadataPresented){
                             lastChange=st.st_mtimespec;
                             return;
                         }
                         NSData *json=load(path,16384);
                         if(json){
+                            long long fastSeq=0;
+                            if(only.lastApplied && [only.lastApplied[@"transport"] isEqual:@"dma"] &&
+                               fastSameMetaExtractSeq(only.lastMetadata,json,&fastSeq) &&
+                               fastSeq>only.sequence && fastSeq<=UINT32_MAX){
+                                int w=[only.lastApplied[@"width"] intValue];
+                                int h=[only.lastApplied[@"height"] intValue];
+                                only.lastMetadata=json;
+                                if(w>=1 && h>=1 && w<=4096 && h<=4096 &&
+                                   [only present:nil size:NSMakeSize(w,h) dmaSequence:(uint32_t)fastSeq]){
+                                    only.sequence=fastSeq;
+                                    only.metadataPresented=YES;
+                                    singleWinIno=wst.st_ino;
+                                    lastChange=st.st_mtimespec;
+                                    return;
+                                }
+                            }
                             NSDictionary *d=[NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
                             if([d isKindOfClass:NSDictionary.class] && [d[@"id"] unsignedIntValue]==only.key &&
                                [d[@"transport"] isEqual:@"dma"] && [d[@"session"] unsignedIntValue]==only.session){
@@ -1170,7 +1214,7 @@ static BOOL sameStructuralMeta(NSDictionary *a, NSDictionary *b) {
             }
             lastChange=st.st_mtimespec;
             nextScan=monoNow+0.25;
-            nextFullDir=monoNow+0.10;
+            nextFullDir=monoNow+0.25;
         }
     }
     retry=NO;
