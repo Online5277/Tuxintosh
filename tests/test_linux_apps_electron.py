@@ -64,6 +64,51 @@ class TestLinuxAppsElectron(unittest.TestCase):
             check=True,
         )
         self.assertEqual(p.returncode, 0)
+        p_portal = subprocess.run(
+            ["/usr/bin/true"],
+            preexec_fn=linux_apps._portal_nice,
+            check=True,
+        )
+        self.assertEqual(p_portal.returncode, 0)
+
+    def test_client_priority_preexec_blocks_negative_self_boost(self):
+        import subprocess
+        code = (
+            "import os, resource, sys\n"
+            "lim = resource.getrlimit(resource.RLIMIT_NICE)\n"
+            "assert lim[0] <= 20 and lim[1] <= 20, lim\n"
+            "assert os.getpriority(os.PRIO_PROCESS, 0) >= 0\n"
+            "try:\n"
+            "    os.setpriority(os.PRIO_PROCESS, 0, -8)\n"
+            "    sys.exit(2)\n"
+            "except PermissionError:\n"
+            "    sys.exit(0)\n"
+        )
+        p = subprocess.run(
+            ["/usr/bin/python3", "-c", code],
+            preexec_fn=linux_apps._client_priority_preexec,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_needs_xwayland_skips_native_wayland_chromium_and_kitty(self):
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"TUX_XWAYLAND": "1", "TUX_XWAYLAND_CHROMIUM": "0"}, clear=False):
+            antigravity = {"desktop_id": "antigravity", "name": "Antigravity", "terminal": False}
+            self.assertFalse(linux_apps.needs_xwayland(antigravity, ["/opt/Antigravity/antigravity-app"], is_flatpak=False))
+            brave = {"desktop_id": "brave-browser", "name": "Brave", "terminal": False}
+            self.assertFalse(linux_apps.needs_xwayland(brave, ["/usr/bin/brave"], is_flatpak=False))
+            kitty = {"desktop_id": "kitty", "name": "kitty", "terminal": False}
+            self.assertFalse(linux_apps.needs_xwayland(kitty, ["/usr/bin/kitty"], is_flatpak=False))
+            # Non-Chromium desktop apps (e.g. Steam, Prism Launcher), Flatpak, and _session keep Xwayland.
+            steam = {"desktop_id": "steam", "name": "Steam", "terminal": False}
+            self.assertTrue(linux_apps.needs_xwayland(steam, ["/usr/bin/steam"], is_flatpak=False))
+            self.assertTrue(linux_apps.needs_xwayland(antigravity, ["/usr/bin/flatpak", "run", "com.foo.Bar"], is_flatpak=True))
+            self.assertTrue(linux_apps.needs_xwayland({"_session": True}, [], is_flatpak=False))
+        with mock.patch.dict(os.environ, {"TUX_XWAYLAND": "1", "TUX_XWAYLAND_CHROMIUM": "1"}, clear=False):
+            self.assertTrue(linux_apps.needs_xwayland(antigravity, ["/opt/Antigravity/antigravity-app"], is_flatpak=False))
 
 
 if __name__ == "__main__":

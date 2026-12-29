@@ -66,7 +66,7 @@ const BASE_ALIGN: u64 = 2 << 20;
 /// reserve ([`State::whole`]) is not freed while the device is in use. A driver may hold a
 /// submission made during a free for the rest of it:
 /// [`Metrics::submissions_during_frees`](crate::Metrics::submissions_during_frees) counts them.
-pub(crate) const IDLE_AGE_NANOS: u64 = 2_000_000_000;
+pub(crate) const IDLE_AGE_NANOS: u64 = 15_000_000_000;
 
 /// The idle events: what the device keeps idle is passed over, and due, once this many of the
 /// device's events ([`Pool::event`]) have come since it went idle, as well as the idle age. The
@@ -99,7 +99,7 @@ pub(crate) const IDLE_EVENTS: u64 = 1024;
 /// one with no block held, make their memory on their own thread. A further staging region goes
 /// once no span of it has been live for this long, whether or not the device is in use
 /// ([`crate::submit::Work::idle_region`]).
-pub(crate) const QUIET_NANOS: u64 = 3_000_000_000;
+pub(crate) const QUIET_NANOS: u64 = 20_000_000_000;
 
 /// The long bound: the bytes a class's idle long allocations, each made for a take longer than
 /// [`ALLOCATION_LEN`], hold at most while the device is in use. Past it the idle rule frees the
@@ -107,7 +107,7 @@ pub(crate) const QUIET_NANOS: u64 = 3_000_000_000;
 /// retired ([`Cause::OverBound`]), one a pass; the newest goes only as the rule frees any, so a
 /// program that takes one long length again each frame keeps it whatever its length. 256 MiB,
 /// sixteen units.
-pub(crate) const IDLE_LONG_BYTES: u64 = 512 << 20;
+pub(crate) const IDLE_LONG_BYTES: u64 = 1024 << 20;
 
 /// How soon the block-maker thread reads again a sparse bind that an imported block given back
 /// waits for ([`bound`]): a bind completes with no retirement round to wake the thread where no

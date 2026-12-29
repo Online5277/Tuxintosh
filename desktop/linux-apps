@@ -15,6 +15,7 @@ import json
 import os
 import plistlib
 import re
+import resource
 import secrets
 import shlex
 import shutil
@@ -332,16 +333,67 @@ def app_memory_high():
         return 0
 
 
+def _portal_nice():
+    """Run portal GPU broker and Wayland compositor at display tier (-9),
+    clamped safely to RLIMIT_NICE so heavy app launches cannot preempt frames."""
+    target = -9
+    try:
+        soft, _ = resource.getrlimit(resource.RLIMIT_NICE)
+        if soft != resource.RLIM_INFINITY:
+            min_nice = 20 - int(soft)
+            if target < min_nice:
+                target = min_nice
+    except (OSError, ValueError):
+        pass
+    try:
+        os.setpriority(os.PRIO_PROCESS, 0, target)
+    except OSError:
+        pass
+
+
+def _client_priority_preexec():
+    """Cap Linux client apps' RLIMIT_NICE to 20 (nice >= 0) so Chromium/Electron
+    cannot self-boost to nice -8 and preempt gpu-host, WindowServer, or audio."""
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NICE)
+        cap = 20
+        new_hard = cap if hard == resource.RLIM_INFINITY or hard > cap else hard
+        new_soft = cap if soft == resource.RLIM_INFINITY or soft > cap else soft
+        if new_soft > new_hard:
+            new_soft = new_hard
+        resource.setrlimit(resource.RLIMIT_NICE, (new_soft, new_hard))
+    except (OSError, ValueError):
+        pass
+    try:
+        if os.getpriority(os.PRIO_PROCESS, 0) < 0:
+            os.setpriority(os.PRIO_PROCESS, 0, 0)
+    except OSError:
+        pass
+
+
 def place_app(client, high):
     """Send only a process ID and resource policy to the user manager."""
     unit = f"tuxintosh-client-{client.pid}-{secrets.token_hex(5)}.scope"
-    fields = ["PIDs", "au", "1", str(client.pid), "MemoryHigh", "t", str(high),
-              "MemoryAccounting", "b", "true", "CollectMode", "s", "inactive-or-failed"]
+    props = [
+        ("PIDs", "au", "1", str(client.pid)),
+        ("MemoryHigh", "t", str(high)),
+        ("MemoryAccounting", "b", "true"),
+        ("CollectMode", "s", "inactive-or-failed"),
+    ]
+    try:
+        controllers = set(Path("/sys/fs/cgroup/cgroup.controllers").read_text().split())
+    except OSError:
+        controllers = set()
+    if "cpu" in controllers:
+        props.append(("CPUWeight", "t", "60"))
+    if "io" in controllers:
+        props.append(("IOWeight", "t", "60"))
+    fields = [item for prop in props for item in prop]
     try:
         manager = ["/usr/bin/busctl", f"--address=unix:path=/run/user/{os.getuid()}/bus",
                    "--timeout=750ms", "call", "org.freedesktop.systemd1",
                    "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
-                   "StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail", "4", *fields, "0"]
+                   "StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail", str(len(props)), *fields, "0"]
         if subprocess.run(manager, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL, close_fds=True, env={"PATH": "/usr/bin:/bin"},
                           timeout=0.9).returncode:
@@ -361,6 +413,7 @@ def place_app(client, high):
 def spawn_client(cmd, high, **options):
     # File-descriptor launches keep their original executable and descriptor
     # contract. Flatpak manages its own scopes. Never launch a client twice.
+    options.setdefault("preexec_fn", _client_priority_preexec)
     if not high or "pass_fds" in options or "executable" in options:
         return subprocess.Popen(cmd, **options), False
     try:
@@ -966,6 +1019,28 @@ def looks_chromium(app, argv):
         except OSError:
             pass
     return False
+
+
+def needs_xwayland(app, argv, is_flatpak=False):
+    """Skip xwayland-satellite for native Wayland Chromium/Electron/kitty apps.
+
+    Chromium/Electron probes DISPLAY on startup even under --ozone-platform=wayland,
+    waking xwayland-satellite + Xwayland and creating a spare NVIDIA GPU context
+    mid-launch. Set TUX_XWAYLAND_CHROMIUM=1 to force Xwayland for Chromium apps.
+    """
+    if os.getenv("TUX_XWAYLAND", "1") == "0":
+        return False
+    if app.get("_session") or is_flatpak:
+        return True
+    if os.getenv("TUX_XWAYLAND_CHROMIUM", "0") == "1":
+        return True
+    if app.get("terminal"):
+        return False
+    if argv and Path(argv[0]).name == "kitty":
+        return False
+    if looks_chromium(app, argv):
+        return False
+    return True
 
 
 def wayland_argv(app, argv):
@@ -2105,11 +2180,6 @@ class Manager:
         display_log = self._open_log(f"{app_id}-display.log")
         inst.logs["broker"] = str(self.logs_dir / f"{app_id}-broker.log")
         inst.logs["display"] = str(self.logs_dir / f"{app_id}-display.log")
-        def _portal_nice():
-            try:
-                os.setpriority(os.PRIO_PROCESS, 0, -4)
-            except OSError:
-                pass
         try:
             broker = subprocess.Popen(
                 [str(PORTAL / "linux-portal-broker")], stdin=subprocess.DEVNULL,
@@ -2134,7 +2204,7 @@ class Manager:
                     break
             except OSError:
                 pass
-            time.sleep(0.04)
+            time.sleep(0.005)
         if not ready:
             display_log.close()
             tail = self._tail(inst.logs["broker"])
@@ -2164,7 +2234,7 @@ class Manager:
                     break
             except OSError:
                 pass
-            time.sleep(0.04)
+            time.sleep(0.005)
         if not display_ready:
             tail = self._tail(inst.logs["display"])
             self._fail(inst, f"The Wayland display did not start.\n{tail}".strip())
@@ -2195,12 +2265,12 @@ class Manager:
         configure_screen_share(app_env, key)
         if steam_openvr_environment(key, app_env):
             self._log("Steam portal: no OpenXR runtime selected, skipping xrizer for this launch")
-        if os.getenv("TUX_XWAYLAND","1")!="0":
-            inst.satellite=satellite(PORTAL/"xwayland-satellite",comp_env)
-            if inst.satellite.listener:
-                app_env.update(DISPLAY=inst.satellite.display,GDK_BACKEND="wayland,x11",QT_QPA_PLATFORM="wayland;xcb",
-                    SDL_VIDEODRIVER="wayland,x11",_JAVA_AWT_WM_NONREPARENTING="1")
         if meta.get("_session"):
+            if needs_xwayland(meta, [], is_flatpak=False):
+                inst.satellite=satellite(PORTAL/"xwayland-satellite",comp_env)
+                if inst.satellite.listener:
+                    app_env.update(DISPLAY=inst.satellite.display,GDK_BACKEND="wayland,x11",QT_QPA_PLATFORM="wayland;xcb",
+                        SDL_VIDEODRIVER="wayland,x11",_JAVA_AWT_WM_NONREPARENTING="1")
             backend=runpy.run_path(str(HERE/"session-portals.py"))["SessionPortals"]
             run=self.runtime_root/"dialogs"
             run.mkdir(mode=0o700,exist_ok=True)
@@ -2226,6 +2296,11 @@ class Manager:
             self._fail(inst, f"The desktop entry cannot be launched: {exc}")
             return
         is_flatpak = flatpak_launcher(argv)
+        if needs_xwayland(meta, argv, is_flatpak=is_flatpak):
+            inst.satellite=satellite(PORTAL/"xwayland-satellite",comp_env)
+            if inst.satellite.listener:
+                app_env.update(DISPLAY=inst.satellite.display,GDK_BACKEND="wayland,x11",QT_QPA_PLATFORM="wayland;xcb",
+                    SDL_VIDEODRIVER="wayland,x11",_JAVA_AWT_WM_NONREPARENTING="1")
         if is_flatpak:
             # Flatpak stores instance IDs, PIDs and the spawn environment in
             # $XDG_RUNTIME_DIR/.flatpak. Its D-Bus portal looks them up under

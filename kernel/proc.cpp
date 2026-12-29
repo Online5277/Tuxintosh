@@ -32,6 +32,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
@@ -788,8 +789,39 @@ int task_of_pid(int32_t pid) {
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
-    prctl(PR_SET_NAME, base ? base + 1 : path_buf, 0, 0, 0);
-    log_program(base ? base + 1 : path_buf);
+    const char* name = base ? base + 1 : path_buf;
+    prctl(PR_SET_NAME, name, 0, 0, 0);
+    log_program(name);
+
+    // Tiered Linux nice scheduling inside the guest so heavy macOS app launches
+    // (e.g. Discord/Electron helpers) and background indexers never preempt
+    // WindowServer, HID input, CoreAudio, or Linux SurfaceHost presentation.
+    const std::string_view full_sv(path_buf);
+    const std::string_view base_sv(name);
+    int target_nice = 0;
+    if (base_sv == "WindowServer" || base_sv == "hidd" || base_sv == "coreaudiod" ||
+        base_sv == "audiomxd" || base_sv == "SurfaceHost") {
+      target_nice = -9;
+    } else if (base_sv == "launchd" || base_sv == "Dock" || base_sv == "SystemUIServer" ||
+               base_sv == "ControlCenter" || base_sv == "NotificationCenter" ||
+               base_sv == "loginwindow" || base_sv == "pboard" || base_sv == "xpcproxy") {
+      target_nice = -5;
+    } else if (base_sv == "mds" || base_sv == "mds_stores" || base_sv == "mdworker" ||
+               base_sv == "mdworker_shared" || base_sv == "corespotlightd" ||
+               base_sv == "corespotlightservice" || base_sv == "iconservicesagent" ||
+               base_sv == "iconservicesd" || base_sv == "backupd" ||
+               base_sv == "photoanalysisd" || base_sv == "mediaanalysisd" ||
+               full_sv.find(".appex/") != std::string_view::npos) {
+      target_nice = 8;
+    }
+    if (target_nice < 0) {
+      struct rlimit rl{};
+      if (getrlimit(RLIMIT_NICE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        const int min_nice = 20 - static_cast<int>(rl.rlim_cur);
+        if (target_nice < min_nice) target_nice = min_nice;
+      }
+    }
+    (void)setpriority(PRIO_PROCESS, 0, target_nice);
   }
 
   // Apfelkern: the load of a new program closes the descriptors that the guest marked

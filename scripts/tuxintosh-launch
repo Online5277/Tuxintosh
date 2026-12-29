@@ -7,6 +7,7 @@ import re
 import fcntl
 import os
 from pathlib import Path
+import resource
 import secrets
 import shutil
 import contextlib
@@ -33,10 +34,25 @@ AMD_ICD = "/usr/share/vulkan/icd.d/radeon_icd.json"
 ICD = NVIDIA_ICD
 
 
+def _clamp_nice(level):
+    """Clamp requested negative nice to the process RLIMIT_NICE ceiling."""
+    level = int(level)
+    if level < 0:
+        try:
+            soft, _ = resource.getrlimit(resource.RLIMIT_NICE)
+            if soft != resource.RLIM_INFINITY:
+                min_nice = 20 - int(soft)
+                if level < min_nice:
+                    level = min_nice
+        except (OSError, ValueError):
+            pass
+    return level
+
+
 def set_process_nice(pid, level):
     """Best-effort process-wide nice adjustment across all live threads."""
     pid = int(pid)
-    level = int(level)
+    level = _clamp_nice(level)
     tids = set()
     try:
         for entry in Path(f"/proc/{pid}/task").iterdir():
@@ -57,7 +73,7 @@ def set_process_nice(pid, level):
 
 def nice_preexec(level):
     """Apply nice before exec() so every thread spawned by the child inherits it."""
-    level = int(level)
+    level = _clamp_nice(level)
     def _apply():
         try:
             os.setpriority(os.PRIO_PROCESS, 0, level)
@@ -208,8 +224,8 @@ class SpeakerClient:
             start = time.monotonic()
             try:
                 self.process = subprocess.Popen(
-                    self.command, stdin=subprocess.DEVNULL, preexec_fn=nice_preexec(-8))
-                set_process_nice(self.process.pid, -8)
+                    self.command, stdin=subprocess.DEVNULL, preexec_fn=nice_preexec(-11))
+                set_process_nice(self.process.pid, -11)
                 while not self.done.wait(1):
                     if self.process.poll() is not None:
                         note(f"Speaker player exited ({self.process.returncode}). Reconnecting.")
@@ -333,7 +349,7 @@ def begin_gpu(addr, verbose, portal_dir=None, icd_path=None, lost=None):
     with gpu_page_policy():
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, env=env, cwd=home,
-                                preexec_fn=nice_preexec(-6))
+                                preexec_fn=nice_preexec(-10))
     ready = threading.Event()
     threading.Thread(target=log_host, args=(proc.stdout, ready, log, addr, lost), daemon=True).start()
     try:
@@ -800,7 +816,7 @@ def run_desktop(args, monitor, lock, previous):
                 if not (DEFAULT_ROOT / "System/Library/Extensions" / BUNDLE / "Contents/MacOS/reims-graphics").is_file():
                     raise RuntimeError("Metal driver missing from the Mac")
                 host = begin_gpu(addr, args.diagnostic, portal_dir, icd_path=icd_path, lost=gpu_lost)
-                set_process_nice(host.pid, -6)
+                set_process_nice(host.pid, -10)
             except (OSError, RuntimeError) as exc:
                 note(f"{exc}. Using the original display mode.")
             else:
@@ -1000,8 +1016,8 @@ def run_desktop(args, monitor, lock, previous):
             except (OSError, ValueError) as exc:
                 note(f"Apple shortcuts and extended clipboard unavailable: {exc}")
         shell_log = STATE / "shell.log"
-        window = subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE, preexec_fn=nice_preexec(-4))
-        set_process_nice(window.pid, -4)
+        window = subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE, preexec_fn=nice_preexec(-9))
+        set_process_nice(window.pid, -9)
         threading.Thread(target=tee_shell_log, args=(window.stderr, shell_log), daemon=True).start()
         window_fd = os.pidfd_open(window.pid)
         resources.callback(os.close, window_fd)
