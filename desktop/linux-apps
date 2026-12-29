@@ -1265,7 +1265,7 @@ fi
 FILES='/Applications/LinuxFiles.app'
 if [ -d /Volumes/Linux/home ] && [ -x "$FILES/Contents/MacOS/LinuxFiles" ]; then
     (
-        sleep 3
+        sleep 1
         "$LSREG" -f "$FILES"
         /usr/bin/open -g "$FILES"
         /System/Library/CoreServices/pbs -update
@@ -1451,7 +1451,10 @@ def sync_root(root, package):
     changed = 0
     created = 0
     icon_rendered = 0
-    for desktop_id in sorted(entries):
+    sorted_ids = sorted(entries)
+    plan = []
+    icon_jobs = []
+    for desktop_id in sorted_ids:
         item = entries[desktop_id]
         client_id = ids[desktop_id]
         bundle_name = assignments[desktop_id]
@@ -1460,13 +1463,31 @@ def sync_root(root, package):
         marker = snapshot[0].get(bundle_dir.name)
         current = bundle_is_current(bundle_dir, item, client_id, surface_bytes, marker)
         saved = existing_icon(icon, item, bundle_dir, old_entry) if marker else None
+        plan.append((desktop_id, item, client_id, bundle_dir, current, saved))
+        if not saved:
+            icon_jobs.append((desktop_id, item))
+    rendered_icons = {}
+    if icon_jobs:
+        from concurrent.futures import ThreadPoolExecutor
+        def _render_one(job):
+            did, it = job
+            src = str(icon.find(it["icon"]) or "")
+            return did, src, icon_stamp(src), render_icns(icon, it["icon"], it["name"])
+        workers = min(8, len(icon_jobs), os.cpu_count() or 4)
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="icon") as pool:
+                for did, src, stmp, ibytes in pool.map(_render_one, icon_jobs):
+                    rendered_icons[did] = (src, stmp, ibytes)
+        else:
+            for job in icon_jobs:
+                did, src, stmp, ibytes = _render_one(job)
+                rendered_icons[did] = (src, stmp, ibytes)
+    for desktop_id, item, client_id, bundle_dir, current, saved in plan:
         icon_bytes = None
         if saved:
             icon_source, stamp = saved
         else:
-            icon_source = str(icon.find(item["icon"]) or "")
-            stamp = icon_stamp(icon_source)
-            icon_bytes = render_icns(icon, item["icon"], item["name"])
+            icon_source, stamp, icon_bytes = rendered_icons[desktop_id]
             icon_rendered += 1
         if not current or not saved:
             existed = bundle_dir.exists()

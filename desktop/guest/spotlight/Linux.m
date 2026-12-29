@@ -95,10 +95,10 @@ static NSDictionary *fetch(int dir,NSDictionary *cursor) {
     NSDictionary *packet=@{@"v":@1,@"id":token,@"after":cursor[@"after"],@"epoch":cursor[@"epoch"],@"limit":@(feedLimit)};
     if (!atomicWrite(dir,req,packet)) return nil;
     NSData *data=nil;
-    for (int n=0;n<118;n++) {
+    for (int n=0;n<180;n++) {
         data=readFile(dir,rsp,feedPageBytes,YES);
         if (data) break;
-        usleep(n<8 ? 3000 : 15000);
+        usleep(n<12 ? 800 : 4000);
     }
     unlinkat(dir,req.UTF8String,0);
     NSDictionary *reply=dictionary(data);
