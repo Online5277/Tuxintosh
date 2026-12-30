@@ -91,6 +91,10 @@ The Linux volume now checks a directory's parent components once per listing. Ea
 
 The panel starts with a fresh timing socket address. The NVIDIA swap settings apply only when the GPU host starts successfully. This keeps the software fallback on its normal display clock. To exercise these startup paths without launching a desktop, run `python3 -IB desktop/tests/test_panel_egl.py` from the repository root.
 
+### Graphics 18
+
+Linux apps still render to their own surfaces and appear in AppKit windows. This pass changes the last step after WindowServer has composed the Mac desktop. On a supported primary NVIDIA display the shell can read a GPU buffer directly instead of moving a full frame through system RAM. See [display transport](../../docs/desktop-debugging.md#checking-the-display-transport) for requirements, diagnostics and comparison switches.
+
 ### Graphics 17
 
 The bridge recognizes an active window after three successive images from the same producer and surface, each at most 24 ms apart, with the same format, size, stride and modifier. When a consumer stalls, the last unclaimed frame is eligible for a GPU snapshot after 48 ms. This returns a buffer to a producer that may otherwise have to wait for the full 150 ms idle deadline. The actual wait also depends on scheduling and GPU completion.

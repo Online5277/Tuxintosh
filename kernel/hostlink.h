@@ -158,6 +158,20 @@ struct Picture {
   uint64_t bytes_per_row;
   bool rgba16f;
 };
+
+#ifdef __x86_64__
+// A successful take hands the primary panel one owned descriptor. Closing
+// the descriptor does not release the GPU slot. Only the matching consumer
+// completion can retire it. A disconnected consumer's slots stay retired.
+struct GpuFrame {
+  int fd = -1;
+  uint32_t slot = 0;
+  uint64_t size = 0, offset = 0, serial = 0;
+};
+void set_gpu_panel(bool enabled);
+bool take_gpu_frame(GpuFrame* out);
+void release_gpu_slot(uint32_t slot);
+#endif
 // Tuxintosh: the framebuffer and the native panel client follow --refresh.
 #ifdef __x86_64__
 inline constexpr int kMaxFps = kPanelMaxHz;

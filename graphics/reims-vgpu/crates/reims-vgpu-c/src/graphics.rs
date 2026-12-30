@@ -1336,6 +1336,61 @@ pub unsafe extern "C" fn rvg_graphics_device_request_stop(device: *mut RvgGraphi
     })
 }
 
+/// Copy a pinned 1080p BGRA8 IOSurface into dedicated opaque-fd memory.
+/// Zero transfers a new fd to the caller. Nonzero requests CPU fallback.
+///
+/// # Safety
+/// A non-null device must be a live graphics handle. Caller pins the block,
+/// excludes writes and acknowledges completion of the previous external
+/// reader of this slot. Non-null outputs must be writable and distinct.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_graphics_device_copy_panel(
+    device: *mut RvgGraphicsDevice,
+    iosurface_id: u32,
+    block_offset: u64,
+    generation: u64,
+    width: u32,
+    height: u32,
+    slot: u32,
+    fd: *mut i32,
+    size: *mut u64,
+    offset: *mut u64,
+    serial: *mut u64,
+) -> i32 {
+    use std::os::fd::IntoRawFd;
+    ffi::export(|| {
+        if fd.is_null() || size.is_null() || offset.is_null() || serial.is_null() {
+            return -1;
+        }
+        // SAFETY: the caller provided four independent writable outputs.
+        unsafe {
+            fd.write(-1);
+            size.write(0);
+            offset.write(0);
+            serial.write(0);
+        }
+        // SAFETY: the caller supplied a live device or NULL.
+        let Some(d) = (unsafe { handle::get(device) }) else {
+            return -1;
+        };
+        let (memory, allocation_size, start, key) = match d.device.copy_panel(
+            iosurface_id, block_offset, generation, width, height, slot,
+        ) {
+            Ok(frame) => frame,
+            Err(reason) => return reason,
+        };
+        // SAFETY: the outputs are valid for this call. Transfer fd ownership last.
+        unsafe {
+            size.write(allocation_size);
+            offset.write(start);
+            serial.write(key);
+            fd.write(memory.into_raw_fd());
+        }
+        0
+    })
+}
+
 /// What the device's display shows now, read back into `dst`: the guest's scanout, or the
 /// IOSurface its display pipe presents, through the display's colour, drawn as the device's
 /// window draws it into a drawable of the display's mode, the size the guest is told (the

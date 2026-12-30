@@ -227,12 +227,14 @@ PanelView::PanelView(PanelLink* link, bool unpaced, QWidget* parent, PanelView* 
   // path as the default for software unless throughput testing was requested.
   if (gpu_ || unpaced_) link_->enableNativeFrames(gpu_ != nullptr);
   if (!gpu_) return;
+  if (!secondary_) connect(link_, &PanelLink::gpuFrame, gpu_, &GpuPanel::receiveGpu);
   connect(gpu_, &QOpenGLWidget::frameSwapped, this, &PanelView::framePresented);
   if (timing_.staging())
     connect(gpu_, &QOpenGLWidget::aboutToCompose, this, [this] { timing_.composing(); });
   connect(gpu_, &GpuPanel::renderer, this, &PanelView::rendererChanged);
   connect(gpu_, &GpuPanel::failed, this, [this] {
     if (!gpu_) return;
+    if (gpu_->showingGpu()) image_ = {};
     gpu_->hide();
     gpu_->deleteLater();
     gpu_ = nullptr;
@@ -433,6 +435,7 @@ void PanelView::resizeEvent(QResizeEvent* e) {
 }
 
 void PanelView::setPower(bool on) {
+  if (!on && gpu_) gpu_->saveDirect();
   if (on && !on_) requestCapture();
   on_ = on;
   if (!on) { timing_.clear(); releaseInput(); }

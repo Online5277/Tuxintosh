@@ -56,10 +56,38 @@ constexpr uint64_t address_features(uint64_t offered, bool enable) {
           // No native window. Fall back to Tuxintosh's framebuffer scanout.
           rp.result = kIOReturnUnsupported;
           break;""",
-    (761, 761): """          // Tuxintosh: strict mode is only used by the panel and display pipe.
+    (760, 761): """        case gpulink::kPanelCopy: {
+          // A copy must complete before we hand the descriptor to another
+          // process. Never transfer an allocation in use by the GPU.
+          static const bool enabled = getenv("TUX_PANEL_GPU") &&
+                                      !strcmp(getenv("TUX_PANEL_GPU"), "1");
+          if (!enabled || rq.scalars_in != 2 || rq.scalars_out != 3 || !rq.in[0] ||
+              rq.in[0] > UINT32_MAX || (rq.in[1] != 0 && rq.in[1] != 2)) {
+            rp.result = kIOReturnUnsupported;
+            break;
+          }
+          PanelCopy panel{static_cast<uint32_t>(rq.in[1])};
+          rp.result = surface_lock(fd, static_cast<uint32_t>(rq.in[0]), true, true, &panel);
+          if (rp.result == kIOReturnSuccess && panel.fd >= 0) {
+            pass_fd = panel.fd;
+            rp.scalars_out = 3;
+            rp.out[0] = panel.size;
+            rp.out[1] = panel.offset;
+            rp.out[2] = panel.serial;
+          } else {
+            if (panel.fd >= 0) close(panel.fd);
+            rp.result = kIOReturnUnsupported;
+          }
+          break;
+        }
+        case gpulink::kSurfaceLock:
+          // Tuxintosh: strict mode is only used by the panel and display pipe.
           rp.result = surface_lock(fd, static_cast<uint32_t>(rq.in[0]), rq.in[1] != 0,
                                    rq.in[1] && rq.scalars_in == 3 && rq.in[2] == 1);""",
     (766, 769): "", (869, 874): "", (1062, 1063): "",
+    (787, 787): """      const bool sent = send_packet(fd, rp, struct_out, pass_fd);
+      if (rq.op == gpulink::kPanelCopy && pass_fd >= 0) close(pass_fd);
+      if (!sent) break;""",
     (1078, 1078): "", (1080, 1083): "",
     # No window means no Android copy notices. Preserve ownership of completion bytes.
     (1133, 1145): """          const auto* record = const_cast<const uint8_t*>(rec);
@@ -195,13 +223,41 @@ constexpr uint64_t address_features(uint64_t offered, bool enable) {
         }""",
     (2300, 2300): "          uint64_t at = 0;",
     (3252, 3257): "    post(bytes_of(release), RGFX_EVT_COMPLETE, &reply);",
-    (3332, 3332): "  int32_t surface_lock(int fd, uint32_t surface, bool read_only, bool scanout) {",
+    (3332, 3332): """  struct PanelCopy {
+    uint32_t slot;
+    int32_t fd = -1;
+    uint64_t size = 0, offset = 0, serial = 0;
+  };
+  int32_t surface_lock(int fd, uint32_t surface, bool read_only, bool scanout, PanelCopy* panel = nullptr) {""",
+    (3363, 3363): """    const uint64_t cpu_generation = b.cpu_gen;
+    // Exporting to the display does not bring CPU pages up to date.
+    // Keep the dirty bit for captures, CPU clients and panel fallback.
+    if (!panel) b.written = false;""",
     (3378, 3381): """          // Tuxintosh: do not download or retire incomplete scanout writes.
           if (scanout) result = kIOReturnTimeout;
           else if (++surface_waits_out_ <= 8)
             say("surface %u: a CPU lock goes on with a command buffer that writes it not complete after 5 s",
                 surface);
           break;""",
+    (3393, 3393): """    if (panel && written && result == kIOReturnSuccess) {
+      const auto status = rvg_graphics_device_copy_panel(device_, surface, offset, cpu_generation,
+              1920, 1080, panel->slot, &panel->fd, &panel->size,
+              &panel->offset, &panel->serial);
+      if (status != 0 || panel->fd < 0) {
+        static std::atomic<unsigned> failures{0};
+        if (failures.fetch_add(1, std::memory_order_relaxed) < 8)
+          say("panel: using CPU readback (export status %d)", status);
+        result = kIOReturnUnsupported;
+      } else {
+        static std::atomic<unsigned> transfers{0};
+        if (transfers.fetch_add(1, std::memory_order_relaxed) == 0)
+          say("panel: first GPU copy completed");
+      }
+    } else if (written && result == kIOReturnSuccess) {""",
+    (3407, 3407): """      if (panel) {
+        if (now.cpu_gen != cpu_generation) result = kIOReturnUnsupported;
+      } else if (result == kIOReturnSuccess) {""",
+    (3415, 3415): """    } else if (panel) result = kIOReturnUnsupported;""",
     (3399, 3400): """      // Tuxintosh: preserve the dirty bit so the next frame retries the download.
       if (result == kIOReturnSuccess && status_of(reply) != RGFX_STATUS_OK) {
         if (scanout) result = kIOReturnInternalError;

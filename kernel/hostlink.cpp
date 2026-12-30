@@ -102,6 +102,11 @@ std::atomic<bool (*)(Picture*, unsigned)> g_scanout_lock[2]{};
 std::atomic<void (*)()> g_scanout_unlock[2]{};
 bool g_power = true;
 uint32_t g_sensor_us[kSensors + 1] = {};  // by Sensor: how often iOS wants its samples, 0 none (under g_lock)
+#ifdef __x86_64__
+// Only the first negotiated GPU connection may borrow the device slots.
+// Neither a second panel nor a reconnect can retire a previous reader's work.
+std::atomic<bool> g_gpu_claimed{false};
+#endif
 // A client of the panel link: the app that shows the panel, a tool beside it (tools/panel.py).
 struct PanelClient {
   int fd;
@@ -113,6 +118,19 @@ struct PanelClient {
   bool relative_query = false;  // Tuxintosh: reply from the sender thread, between frames
   bool bgrx = false;  // Tuxintosh: this connection requested native updates (under g_lock)
   bool dual = false;  // Only negotiated clients receive the right display.
+#ifdef __x86_64__
+  std::atomic<bool> gpu{false}, forceCpu{false};
+  void disableGpu(bool refresh) {
+    if (!gpu.exchange(false)) return;
+    set_gpu_panel(false);
+    // A renderer error can be the last event on a stationary desktop.
+    // Request an ordinary frame even if no subsequent swap arrives.
+    if (refresh) {
+      forceCpu.store(true);
+      changed(false, 0);
+    }
+  }
+#endif
 };
 std::atomic<InputSink> g_sink{nullptr};
 std::atomic<bool> g_started{false};
@@ -212,10 +230,20 @@ void* touch_main(void* arg) {
 #ifdef __x86_64__
     } else if (magic == kPanelBgrx) {
       // Tuxintosh: wake this sender even if the screen has not changed since its RGBA frame.
-      if ((w[0] == panel_ipc::offer || w[0] == panel_ipc::pairOffer) && client->bgrx) {
-        client->shared.connectOnce(fd, w + 1, client->dual, w[0] == panel_ipc::pairOffer);
+      if ((w[0] == panel_ipc::offer || w[0] == panel_ipc::pairOffer ||
+           w[0] == panel_ipc::gpuOffer) && client->bgrx) {
+        client->shared.connectOnce(fd, w + 1, client->dual, w[0] != panel_ipc::offer,
+                                   w[0] == panel_ipc::gpuOffer);
       } else if (w[0] == panel_ipc::ready && !w[1] && !w[2] && !w[3]) {
         client->shared.accept();
+        if (client->shared.peer.value >= 0 && !g_gpu_claimed.exchange(true)) {
+          set_gpu_panel(true);
+          client->gpu.store(true);
+        }
+      } else if (w[0] == panel_ipc::gpuRelease) {
+        if (w[3]) client->disableGpu(true);
+        else if (client->gpu.load() && client->shared.releaseGpu(w[1], w[2]))
+          release_gpu_slot(w[1]);
       } else if (w[0] == panel_ipc::consumed && !w[3]) {
         client->shared.release(w[1], w[2]);
       } else if (!w[0] && w[1] == kPanelRelative && !w[2] && !w[3]) {
@@ -370,8 +398,35 @@ struct PanelSender {
   }
 
   bool alternate = false;
+  bool sized = false;  // The client has a complete native 1080p primary picture.
   enum Result { Done, Missed, Disconnected };
   Result capture() {
+#ifdef __x86_64__
+    if (!head && client.forceCpu.exchange(false)) {
+      damage.reset();
+      sent_hash = 0;
+    }
+    if (!head && native && sized && client.gpu.load()) {
+      GpuFrame frame;
+      if (take_gpu_frame(&frame)) {
+        panel_ipc::FD fd;
+        fd.reset(frame.fd);
+        // The CPU snapshot predates this frame. Even if the next CPU
+        // pixels compare equal, the receiver needs a complete upload.
+        damage.reset();
+        sent_hash = 0;
+        const panel_ipc::GpuInfo info{frame.slot, seen, frame.size, frame.offset, frame.serial};
+        if (client.gpu.load() && client.shared.sendGpu(info, fd.value)) {
+          const uint32_t hdr[4] = {panel_ipc::gpuFrame, 1920, 1080, seen};
+          std::lock_guard<std::mutex> write(client.wire);
+          return write_all(client.fd, hdr, sizeof hdr) ? Done : Disconnected;
+        }
+        // No TCP header was written. Retire this transport and serve the
+        // very same change over the normal path below.
+        client.disableGpu(false);
+      }
+    }
+#endif
     auto lock = g_scanout_lock[head].load();
     auto unlock = g_scanout_unlock[head].load();
     Picture p;
@@ -386,6 +441,7 @@ struct PanelSender {
       const bool changed = damage.capture(p, slot, panel_ipc::capacity);
       unlock();
       if (!changed) return Done;
+      sized = p.width == 1920 && p.height == 1080;
       sent_hash = 0;
       uint32_t update[8] = {head ? kPanelBgrx2 : kPanelBgrx, p.width, p.height, seen,
                                   damage.x, damage.y, damage.width, damage.height};
@@ -404,6 +460,7 @@ struct PanelSender {
     }
     const uint64_t hash = scan(p, &out);
     unlock();
+    sized = false;
     if (hash == sent_hash) return Done;
     damage.reset();
     sent_hash = hash;
@@ -524,6 +581,9 @@ void* serve_client(void* arg) {
     if (s.started) pthread_join(s.worker, nullptr);
     pthread_cond_destroy(&s.wake);
   }
+#ifdef __x86_64__
+  client.disableGpu(false);
+#endif
   close(fd);
   return nullptr;
 }

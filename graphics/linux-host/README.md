@@ -4,6 +4,8 @@ This Linux x86-64 frontend serves Tuxintosh's existing GPU socket protocol. It r
 
 ## Build and verify
 
+The optional `kPanelCopy` request is separate from direct presentation. The display kernel still controls the refresh clock. Build both the host and the matching Reims library to enable the [GPU display transport](../../docs/desktop-debugging.md#checking-the-display-transport). The original CPU path remains available for unsupported frames.
+
 Run these commands here after building the matching Reims library and compile helper.
 
 ```sh

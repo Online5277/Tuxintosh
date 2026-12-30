@@ -84,6 +84,10 @@ enum Op : uint32_t {
   // The surface in[0] is gone from every process: returns once no block names its pages, so
   // they may be another surface's. kIOReturnTimeout where one still does. Of no client.
   kSurfaceGone = 14,
+  // Optional Linux panel export. Request: IOSurface, slot (0 or 2).
+  // Reply: dedicated opaque memory fd, allocation size, byte offset and
+  // allocation serial. Does not synchronize or retire the CPU copy.
+  kPanelCopy = 15,
 };
 
 struct Request {

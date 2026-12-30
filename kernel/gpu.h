@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+namespace idroid::hostlink { struct GpuFrame; }
 namespace idroid::gpu {
 
 // The class of the accelerator's registry entry Metal matches.
@@ -113,6 +114,7 @@ bool surface_ram(int* fd, uint64_t* size);
 void surface_lock(uint32_t id, bool read_only);
 // Tuxintosh: do not show an unconfirmed readback.
 bool scanout_read(uint32_t id, unsigned head = 0);
+bool scanout_copy(uint32_t id, hostlink::GpuFrame& frame);
 // Surface `id` is gone from every process. False where the host still uses its pages, which
 // then are no other surface's.
 bool surface_gone(uint32_t id);

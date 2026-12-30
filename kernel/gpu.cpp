@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "gpu.h"
+#include "hostlink.h"
 #include "h264_bundle.h"
 #include "h264_caps.h"
 #include "identity.h"
@@ -309,7 +310,7 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   ssize_t n;
   // Tuxintosh: surface_ram() can hold the IOSurface map lock. Its metadata
   // request requires no GPU work, and callers can retry a failed lookup.
-  const bool ram = rq.op == gpulink::kSurfaceRam;
+  const bool ram = rq.op == gpulink::kSurfaceRam || rq.op == gpulink::kPanelCopy;
   PacketClock::time_point deadline{};
   if (ram) deadline = PacketClock::now() + std::chrono::milliseconds(500);
   // A completion wait can depend on the old GPU client being closed by
@@ -345,7 +346,7 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   int got = -1;
   for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm))
     if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) memcpy(&got, CMSG_DATA(cm), sizeof got);
-  bool ok = n >= static_cast<ssize_t>(sizeof rp) && (reply.msg_flags & MSG_TRUNC) == 0;
+  bool ok = n >= static_cast<ssize_t>(sizeof rp) && (reply.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) == 0;
   if (ok) {
     memcpy(&rp, recv_buf, sizeof rp);
     ok = sizeof rp + rp.struct_out_size == static_cast<size_t>(n) && rp.scalars_out <= gpulink::kScalars;
@@ -1076,6 +1077,49 @@ bool surface_ram(int* fd, uint64_t* size) {
 }
 
 void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u}); }
+
+#ifdef __x86_64__
+bool scanout_copy(uint32_t id, hostlink::GpuFrame& frame) {
+  if (!id || g_host.empty() || (frame.slot != 0 && frame.slot != 2)) return false;
+  int fd = -1;
+  {
+    std::lock_guard<std::mutex> hold(g_plain_lock);
+    if (g_plain_pid == getpid() && !g_plain.empty()) {
+      fd = g_plain.back();
+      g_plain.pop_back();
+    }
+  }
+  if (fd < 0) fd = dial(true);
+  if (fd < 0) return false;
+  gpulink::Request rq{};
+  rq.magic = gpulink::kMagic;
+  rq.op = gpulink::kPanelCopy;
+  rq.scalars_in = 2;
+  rq.in[0] = id;
+  rq.in[1] = frame.slot;
+  rq.scalars_out = 3;
+  gpulink::Reply rp{};
+  std::vector<uint8_t> bytes;
+  int memory = -1;
+  const bool answered = exchange(fd, rq, nullptr, rp, bytes, &memory);
+  {
+    std::lock_guard<std::mutex> hold(g_plain_lock);
+    if (answered && g_plain_pid == getpid() && g_plain.size() < 4) g_plain.push_back(fd);
+    else ::close(fd);
+  }
+  if (!answered || rp.result || memory < 0 || !bytes.empty() || rp.scalars_out != 3 ||
+      rp.out[0] > (64u << 20) || rp.out[1] > rp.out[0] || rp.out[1] % 4 ||
+      rp.out[0] - rp.out[1] < 1920 * 1080 * 4 || !rp.out[2]) {
+    if (memory >= 0) ::close(memory);
+    return false;
+  }
+  frame.fd = prefer_private(memory);
+  frame.size = rp.out[0];
+  frame.offset = rp.out[1];
+  frame.serial = rp.out[2];
+  return frame.fd >= 0;
+}
+#endif
 
 // Tuxintosh: the pipe accepts two pending transactions and waits up to
 // five seconds for progress. Keep a missed readback below that limit.

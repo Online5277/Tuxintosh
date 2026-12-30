@@ -17,8 +17,35 @@ class PanelMapping : public QObject {
  public:
   panel_ipc::Receiver mapping;
   bool paired = false;
+  bool gpuDisabled = false;
+  bool gpuHeld[2]{};
+  void disableGpu() {
+    if (gpuDisabled) return;
+    gpuDisabled = true;
+    emit gpuReleased(0, 0, true);
+    // Drop unread descriptors, leaving the CPU mapping intact. Ignore
+    // notifications already on the TCP connection until the next CPU frame.
+    mapping.peer.reset();
+  }
  signals:
   void released(quint32 slot, quint32 sequence);
+  void gpuReleased(quint32 slot, quint32 sequence, bool failed);
+};
+
+// GUI-thread lease. A superseded, unsubmitted picture can release immediately.
+// The GL consumer retains a submitted lease until its upload fence signals.
+struct PanelGpuFrame {
+  std::shared_ptr<PanelMapping> owner;
+  panel_ipc::GpuInfo info{};
+  panel_ipc::FD fd;
+  bool accepted = false;
+  ~PanelGpuFrame() {
+    if (!owner) return;
+    if (!accepted) owner->disableGpu();
+    if (owner->gpuDisabled) return;
+    owner->gpuHeld[info.slot / 2] = false;
+    emit owner->gpuReleased(info.slot, info.seq, false);
+  }
 };
 
 class PanelLink : public QObject {
@@ -49,6 +76,7 @@ class PanelLink : public QObject {
   void sendRelative(float dx, float dy, quint32 buttons);
 
  signals:
+  void gpuFrame(const std::shared_ptr<PanelGpuFrame>& frame);
   void snapshot(const QImage& image, QRect damage, quint32 sequence, bool secondary);
   void frame(const QImage& image, quint32 sequence, bool secondary);
   // Direct connection in the GUI thread. The view copies the patch before read() resumes.

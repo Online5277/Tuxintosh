@@ -1330,6 +1330,54 @@ struct FrontBuffer {
   hostlink::Picture picture{};
 };
 FrontBuffer g_fronts[2];
+#ifdef __x86_64__
+// Only the primary display worker prepares new frames. Other threads may
+// consume, discard or release them, and must never overwrite a leased slot.
+struct PanelExports {
+  std::atomic<bool> enabled{false};
+  std::atomic<bool> busy[2]{};
+  hostlink::GpuFrame pending{};  // primary front lock
+  unsigned next = 0, misses = 0;
+
+  void discard(hostlink::GpuFrame& f) {
+    if (f.fd < 0) return;
+    ::close(f.fd);
+    busy[f.slot / 2].store(false);
+    f = {};
+  }
+  bool prepare(uint32_t id, hostlink::GpuFrame& out) {
+    if (!enabled.load()) return false;
+    if (misses >= 4) {
+      if (++misses < 72) return false;
+      misses = 0;
+    }
+    iosurface::Props lay;
+    void* base = nullptr;
+    if (!iosurface::hold(id, &lay, &base)) return false;
+    const bool matches = lay.width == 1920 && lay.height == 1080 && lay.plane_count == 0 &&
+        lay.bytes_per_element == 4 && lay.element_width == 1 && lay.element_height == 1 &&
+        lay.bytes_per_row >= 7680 && lay.bytes_per_row <= lay.alloc_size / 1080;
+    iosurface::unhold(id);  // the pipe holds the surface for the entire transaction
+    if (!matches) return false;
+    for (unsigned i = 0; i < 2; ++i) {
+      const unsigned index = (next + i) % 2;
+      if (busy[index].exchange(true)) continue;
+      out.slot = index * 2;
+      if (!gpu::scanout_copy(id, out)) {
+        busy[index].store(false);
+        ++misses;
+        return false;
+      }
+      next = 1 - index;
+      misses = 0;
+      return true;
+    }
+    return false;
+  }
+};
+PanelExports g_exports;
+thread_local hostlink::GpuFrame t_export;
+#endif
 // The surface a thread of the link reads: held for the read, so its pages stay.
 thread_local uint32_t t_front_read = 0;
 
@@ -1414,6 +1462,16 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
     if (deferred_front) *deferred_front = old;
     else if (old) iosurface::unhold(old);
   }
+#ifdef __x86_64__
+  if (!head) {
+    std::lock_guard<std::mutex> hold(front.lock);
+    g_exports.discard(g_exports.pending);
+    if (g_exports.enabled.load() && t_export.fd >= 0 && front.id == surface_id) {
+      g_exports.pending = t_export;
+      t_export = {};
+    }
+  }
+#endif
   hostlink::set_scanout(front_lock, front_unlock, head);
   if (gpu::glass()) g_intel_scanout[head].store(true);
   // The GPU's picture, where the host shows those: the surface's pages are not read at all.
@@ -3767,3 +3825,24 @@ void init() {
 }
 
 }  // namespace idroid::iokit
+
+#ifdef __x86_64__
+namespace idroid::hostlink {
+void set_gpu_panel(bool enabled) {
+  std::lock_guard<std::mutex> hold(iokit::g_fronts[0].lock);
+  iokit::g_exports.enabled.store(enabled);
+  if (!enabled) iokit::g_exports.discard(iokit::g_exports.pending);
+}
+bool take_gpu_frame(GpuFrame* out) {
+  std::lock_guard<std::mutex> hold(iokit::g_fronts[0].lock);
+  auto& ready = iokit::g_exports.pending;
+  if (ready.fd < 0) return false;
+  *out = ready;
+  ready = {};
+  return true;
+}
+void release_gpu_slot(uint32_t slot) {
+  if (slot == 0 || slot == 2) iokit::g_exports.busy[slot / 2].store(false);
+}
+}  // namespace idroid::hostlink
+#endif

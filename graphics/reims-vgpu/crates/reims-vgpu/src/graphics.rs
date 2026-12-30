@@ -203,6 +203,8 @@ mod decode;
 #[cfg(any(any(target_os = "linux", target_os = "android"), windows))]
 mod decode_sizes;
 mod device_info;
+#[cfg(target_os = "linux")]
+mod panel;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod direct;
 #[cfg(windows)]
@@ -1480,6 +1482,8 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             };
             decoder.set_private_blocks(private_blocks.clone());
             let control = Arc::new(GraphicsControl {
+                #[cfg(target_os = "linux")]
+                panel: Default::default(),
                 decoders: decoder.decoders(),
                 device: gpu_device,
                 presents,
@@ -2605,6 +2609,9 @@ fn held_up(bound: std::time::Duration, held: &str) -> String {
 /// walk holds up neither ring 0 nor another queue. A command buffer's completion, which runs on a
 /// GPU thread of its own, never touches the decoder: it only posts through the queue's poster.
 struct GraphicsControl<P: ApiPlatform> {
+    /// Owned display copies, separate from the IOSurface caches and CPU readbacks.
+    #[cfg(target_os = "linux")]
+    panel: [Mutex<panel::Slot<P>>; 4],
     /// The decoder's state, which each message's decoder is made over, and which a doorbell's
     /// thread's answer reads with no decoder made ([`Self::answer_command_buffer`]).
     decoders: Decoders<P>,

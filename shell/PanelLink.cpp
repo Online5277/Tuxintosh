@@ -117,6 +117,26 @@ bool PanelLink::beginMessage() {
   const int headerSize = bgrx ? 2 * kPanelServerHeader : kPanelServerHeader;
   if (got < headerSize) return false;
   if (socket_.skip(headerSize) != headerSize) { socket_.abort(); return false; }
+  if (h[0] == panel_ipc::gpuFrame) {
+    if (!negotiated_ || !shared_ || !shared_->paired || !shared_->mapping.pixels ||
+        !shared_->mapping.retainPeer) { socket_.abort(); return false; }
+    // A GPU picture cannot be the baseline of a subsequent CPU patch.
+    canvas_[0] = {};
+    displayed_[0] = {};
+    if (shared_->gpuDisabled) return true;
+    auto packet = std::make_shared<PanelGpuFrame>();
+    auto& info = packet->info;
+    packet->fd.reset(shared_->mapping.receiveGpu(info));
+    if (packet->fd.value < 0 || info.seq != h[3] || h[1] != 1920 || h[2] != 1080 ||
+        shared_->gpuHeld[info.slot / 2]) {
+      shared_->disableGpu();
+      return true;
+    }
+    shared_->gpuHeld[info.slot / 2] = true;
+    packet->owner = shared_;
+    emit gpuFrame(packet);
+    return true;
+  }
   if (!bgrx && h[0] != kPanelFrame && h[0] != kPanelFrame2) {
     if (h[0] == kPanelPower) {
       if (native_ && !negotiated_ && h[3] == kPanelBgrx) {
@@ -126,11 +146,20 @@ bool PanelLink::beginMessage() {
         if (directRead_ && directImages_ && qEnvironmentVariableIntValue("TUX_PANEL_SHARED") == 1) {
           auto owner = std::shared_ptr<PanelMapping>(new PanelMapping, [](PanelMapping* p) { p->deleteLater(); });
           owner->paired = qEnvironmentVariableIntValue("TUX_PANEL_PAIR") == 1;
+          const bool gpu = owner->paired && qEnvironmentVariableIntValue("TUX_PANEL_GPU") == 1;
           quint32 hello[5] = {kPanelBgrx, owner->paired ? panel_ipc::pairOffer : panel_ipc::offer};
+          if (gpu) hello[1] = panel_ipc::gpuOffer;
           QRandomGenerator::system()->fillRange(hello + 2, 3);
           attempts_ = 0;
           if (owner->mapping.start(hello + 2, dual_, owner->paired)) {
+            owner->mapping.retainPeer = gpu;
             shared_ = owner;
+            if (gpu) connect(owner.get(), &PanelMapping::gpuReleased, this,
+                    [this, weak = std::weak_ptr<PanelMapping>(owner)](quint32 slot, quint32 seq, bool fail) {
+              if (!shared_ || weak.lock() != shared_) return;
+              const quint32 ack[5] = {kPanelBgrx, panel_ipc::gpuRelease, slot, seq, quint32(fail)};
+              send(ack);
+            });
             connect(owner.get(), &PanelMapping::released, this,
                     [this, weak = std::weak_ptr<PanelMapping>(owner)](quint32 slot, quint32 seq) {
               // No old release may acknowledge a new connection's frame.

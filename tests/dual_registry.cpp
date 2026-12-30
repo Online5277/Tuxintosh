@@ -14,12 +14,17 @@ static std::binary_semaphore vblank[2] = {std::binary_semaphore{0},std::binary_s
 namespace idroid {
 uint32_t g_log_mask;
 void logf(const char*, ...) {}
+namespace hostlink {
+bool g_prepare_scanout = false;
+bool g_early_readback = false;
+}
 namespace gpu {
 bool present() { return true; }
 bool native_h264() { return false; }
 bool compositor() { return true; }
 bool present_surface(uint32_t, bool*, uint64_t, uint64_t) { abort(); }
 bool glass() { return true; }
+bool scanout_copy(uint32_t, hostlink::GpuFrame&) { return false; }
 bool kept_from_here() { return false; }
 std::string display_model(uint32_t&) { return {}; }
 }

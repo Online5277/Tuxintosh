@@ -227,7 +227,11 @@ void* read_frames(void* arg) {
       const uint64_t start_ns = frames_now_ns();
       // Tuxintosh: retire a missed transaction as for a missing surface,
       // without switching the front buffer to unconfirmed pixels.
-      const bool ready = valid && t.surface && iosurface::cpu_reads(t.surface, head);
+      const bool ready = valid && t.surface && (
+#ifdef __x86_64__
+          (!head && g_exports.prepare(t.surface, t_export)) ||
+#endif
+          iosurface::cpu_reads(t.surface, head));
       const uint64_t read_end = frames_now_ns();
       guard.lock();
       // The GPU wait may overlap the refresh interval, but neither a flip
@@ -252,6 +256,10 @@ void* read_frames(void* arg) {
         }
       }
       guard.unlock();
+#ifdef __x86_64__
+      // Closed pipe, invalidated generation or a failed front-buffer hold.
+      g_exports.discard(t_export);
+#endif
       if (old_front) iosurface::unhold(old_front);
       if (t.surface) iosurface::unhold(t.surface);
       guard.lock();

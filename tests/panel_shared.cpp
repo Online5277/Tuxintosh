@@ -285,4 +285,86 @@ static void check() {
   static_assert(!std::is_copy_constructible_v<Receiver> && !std::is_copy_assignable_v<Receiver>);
   static_assert(!std::is_copy_constructible_v<Sender> && !std::is_copy_assignable_v<Sender>);
 }
-int main() { check(); }
+static void gpuChannels(bool dual) {
+  Local tcp;
+  Receiver rx;
+  Sender tx;
+  uint32_t key[3];
+  keygen(key);
+  assert(rx.start(key,dual,true));
+  rx.retainPeer=true;
+  tx.connectOnce(tcp.server.value,key,dual,true,true);
+  assert(rx.receive() && rx.peer.value>=0 && tx.peer.value>=0);
+  assert(rx.listener.value<0 && (fcntl(rx.peer.value,F_GETFL)&O_NONBLOCK));
+  assert(fcntl(tx.peer.value,F_GETFL)&O_NONBLOCK);
+  FD fd;
+  fd.reset(int(syscall(SYS_memfd_create, "panel-synthetic-gpu",3)));
+  assert(fd.value>=0);
+  auto bytes=capacity+256;
+  assert(ftruncate(fd.value,bytes)==0);
+  const uint32_t word=0x9eca606e;
+  assert(pwrite(fd.value,&word,4,256)==4);
+  const GpuInfo a{0, UINT32_MAX,bytes,256,1},b{2,0,bytes,256,2};
+  assert(!tx.sendGpu(a,fd.value));
+  GpuInfo info{};
+  assert(rx.receiveGpu(info)==-1 && !info.valid());
+  tx.accept();
+  tx.hold(a.slot,a.seq);
+  assert(tx.sendGpu(a,fd.value));
+  assert(tx.sendGpu(b,fd.value));
+  assert(!tx.sendGpu(a,fd.value) && !tx.sendGpu(b,fd.value));
+  assert(!tx.buffer(0) && tx.buffer(2));
+  assert(!tx.releaseGpu(UINT32_MAX,0) && !tx.releaseGpu(0,0) && !tx.releaseGpu(2,UINT32_MAX));
+  for (auto wanted:{a,b}) {
+    FD owned;
+    owned.reset(rx.receiveGpu(info));
+    assert(info.valid() && !memcmp(&wanted,&info,sizeof info));
+    assert(owned.value>=0 && (fcntl(owned.value,F_GETFD)&FD_CLOEXEC));
+    uint32_t actual{};
+    assert(pread(owned.value,&actual,4,info.offset)==4 && actual==word);
+    assert(tx.releaseGpu(info.slot,info.seq));
+    assert(!tx.releaseGpu(info.slot,info.seq));
+  }
+  assert(!tx.buffer(0));
+  tx.release(0,a.seq);
+  assert(tx.buffer(0));
+  assert(!tx.sendGpu(a,-1));
+  assert(rx.receiveGpu(info)==-1);
+  auto malformed = [&](GpuInfo bad, size_t count = 1, ptrdiff_t length = 0) {
+    auto before=openFds();
+    char data[sizeof(GpuInfo)+4]{};
+    memcpy(data,&bad,sizeof bad);
+    iovec iov{data,sizeof data - 4 + length};
+    alignas(cmsghdr) char ctl[CMSG_SPACE(3*sizeof(int))]{};
+    msghdr m{};
+    m.msg_iov=&iov;m.msg_iovlen=1;
+    if(count){
+      m.msg_control=ctl;
+      m.msg_controllen=CMSG_SPACE(count*sizeof(int));
+      auto* c=CMSG_FIRSTHDR(&m);
+      c->cmsg_level=SOL_SOCKET;c->cmsg_type=SCM_RIGHTS;
+      c->cmsg_len=CMSG_LEN(count*sizeof(int));
+      for(size_t i=0;i<count;++i)memcpy(CMSG_DATA(c)+i*sizeof(int),&fd.value,sizeof fd.value);
+    }
+    assert(sendmsg(tx.peer.value,&m,MSG_NOSIGNAL)==ssize_t(iov.iov_len));
+    assert(rx.receiveGpu(info)==-1 && openFds()==before);
+  };
+  malformed(a,0);malformed(a,2);malformed(a,3);malformed(a,1,-1);malformed(a,1,1);
+  auto bad=a;
+  bad.slot=1;malformed(bad);
+  bad=a;bad.size=capacity-1;malformed(bad);
+  bad=a;bad.size=64*1024*1024+1;malformed(bad);
+  bad=a;bad.offset=255;malformed(bad);
+  bad=a;bad.offset=UINT64_MAX-3;malformed(bad);
+  bad=a;bad.serial=0;malformed(bad);
+  assert(tx.sendGpu(a,fd.value));
+  rx.reset();
+  assert(!rx.retainPeer && rx.peer.value<0 && !tx.sendGpu(b,fd.value));
+}
+int main() {
+  check();
+  auto before=openFds();
+  gpuChannels(false);gpuChannels(true);
+  assert(openFds()==before && Sender::active==0);
+  puts("PASS paired CPU/GPU transport, CLOEXEC, metadata bounds and overflow, independent slots, duplicate/wrong ACK, wrap, malformed/truncated records, queued FD teardown and no leaks");
+}

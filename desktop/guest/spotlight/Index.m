@@ -225,7 +225,13 @@ static BOOL publish(NSArray *items,BOOL add){
     }
     if(separate){
         NSString *filter=@"(title == \"*\") && (contentURL != \"file:///Volumes/Linux/*\")";
+        // The metadata daemon may still be bringing both catalogs online.
+        // Retry the narrow request once before materializing the Linux
+        // catalog. Preserve at least ten seconds for a wildcard fallback.
+        dispatch_time_t retryLimit=dispatch_time(DISPATCH_TIME_NOW,8*NSEC_PER_SEC);
         NSMutableDictionary *known=[self loadPaths:filter before:dispatch_time(DISPATCH_TIME_NOW,4*NSEC_PER_SEC)];
+        if(!known.count && dispatch_time(DISPATCH_TIME_NOW,0)<retryLimit)
+            known=[self loadPaths:filter before:retryLimit];
         if(known.count)return known;
     }
     // Overlapping roots, unsupported predicates, empty catalogs and timeouts

@@ -7,6 +7,11 @@
 using __fp16 = _Float16;  // Host GCC spelling of the half-float panel format.
 #endif
 #include "../kernel/hostlink.cpp"
+namespace idroid::hostlink {
+void set_gpu_panel(bool) {}
+bool take_gpu_frame(GpuFrame*) { return false; }
+void release_gpu_slot(uint32_t) {}
+}
 namespace idroid {
 uint32_t g_log_mask;
 void logf(const char*, ...) {}
