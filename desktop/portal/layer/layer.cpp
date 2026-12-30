@@ -344,32 +344,22 @@ VKAPI_ATTR VkResult VKAPI_CALL beginCommand(VkCommandBuffer cmd,const VkCommandB
     auto d=device(cmd);
     auto next=reinterpret_cast<PFN_vkBeginCommandBuffer>(d->gdp(d->handle,"vkBeginCommandBuffer"));
     VkResult status=next(cmd,info);
-    if(status==VK_SUCCESS && d->parent.enabled)portal_submitted(d->handle,VK_NULL_HANDLE,cmd,false);
+    if(status==VK_SUCCESS && d->parent.enabled)portal_discard(d->handle,cmd);
     return status;
 }
 VKAPI_ATTR VkResult VKAPI_CALL submit(VkQueue queue,uint32_t n,const VkSubmitInfo* submits,VkFence fence){
     auto d=device(queue);
     auto next=reinterpret_cast<PFN_vkQueueSubmit>(d->gdp(d->handle,"vkQueueSubmit"));
-    VkResult status=next(queue,n,submits,fence);
-    if(d->parent.enabled && status==VK_SUCCESS){
-        for(uint32_t i=0;i<n;++i)
-            for(uint32_t j=0;j<submits[i].commandBufferCount;++j)
-                portal_submitted(d->handle,queue,submits[i].pCommandBuffers[j],true);
-    }
-    return status;
+    if(!d->parent.enabled)return next(queue,n,submits,fence);
+    return portal_submit(d->handle,queue,n,submits,fence,next);
 }
 template<bool khr>
 VKAPI_ATTR VkResult VKAPI_CALL submit2(VkQueue queue,uint32_t n,const VkSubmitInfo2* submits,VkFence fence){
     auto d=device(queue);
     auto next=reinterpret_cast<PFN_vkQueueSubmit2>(d->gdp(d->handle,khr?"vkQueueSubmit2KHR":"vkQueueSubmit2"));
     if(!next)return VK_ERROR_EXTENSION_NOT_PRESENT;
-    VkResult status=next(queue,n,submits,fence);
-    if(d->parent.enabled && status==VK_SUCCESS){
-        for(uint32_t i=0;i<n;++i)
-            for(uint32_t j=0;j<submits[i].commandBufferInfoCount;++j)
-                portal_submitted(d->handle,queue,submits[i].pCommandBufferInfos[j].commandBuffer,true);
-    }
-    return status;
+    if(!d->parent.enabled)return next(queue,n,submits,fence);
+    return portal_submit2(d->handle,queue,n,submits,fence,next);
 }
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL getInstanceProcAddr(VkInstance,const char*);
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL getDeviceProcAddr(VkDevice,const char*);

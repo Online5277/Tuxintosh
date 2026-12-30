@@ -23,13 +23,16 @@ type volume struct {
 }
 
 func within(p, base string) bool {
-	return base == "/" || p == base || strings.HasPrefix(p, base+"/")
+	return base == "/" || p == base ||
+		(len(p) > len(base) && p[len(base)] == '/' && strings.HasPrefix(p, base))
 }
 func validPath(p string) bool {
 	return strings.HasPrefix(p, "/") && len(p) < 4096 && utf8.ValidString(p) && path.Clean(p) == p && !strings.ContainsAny(p, "\x00\r\n")
 }
 func validName(name string) bool {
-	return name != "" && name != "." && name != ".." && !strings.Contains(name, "/") && validPath("/"+name)
+	// A single component needs no path cleaning. Reserve a byte for "/".
+	return name != "" && name != "." && name != ".." && len(name) < 4095 &&
+		utf8.ValidString(name) && !strings.ContainsAny(name, "/\x00\r\n")
 }
 
 var maskedRoots = []string{
@@ -67,11 +70,18 @@ var privateNames = func() map[string]bool {
 }()
 
 func blockedName(s string) bool {
-	if privateNames[s] || strings.HasPrefix(s, ".env.") || strings.HasPrefix(s, ".wine") ||
+	if privateNames[s] {
+		return true
+	}
+	// The shortest remaining matches are "auth" and four-byte suffixes.
+	if len(s) < 4 {
+		return false
+	}
+	if strings.HasPrefix(s, ".env.") || strings.HasPrefix(s, ".wine") ||
 		strings.HasPrefix(s, ".steam") || strings.HasPrefix(s, ".trash-") || strings.HasPrefix(s, ".go-fuse") {
 		return true
 	}
-	for _, token := range strings.FieldsFunc(s, func(c rune) bool { return c == '.' || c == '_' || c == '-' || c == ' ' }) {
+	for token := range strings.FieldsFuncSeq(s, func(c rune) bool { return c == '.' || c == '_' || c == '-' || c == ' ' }) {
 		switch token {
 		case "password", "passwords", "passwd", "passphrase", "passphrases", "token", "tokens", "credential", "credentials", "secret", "secrets", "apikey", "apikeys", "oauth", "auth", "cookies":
 			return true
@@ -82,36 +92,45 @@ func blockedName(s string) bool {
 			return true
 		}
 	}
-	for _, suffix := range []string{".p12", ".pfx", ".key", ".kdb", ".keystore", ".jks", ".secret", ".wallet", ".env", ".vdf", ".gpg", ".pgp", ".pem", ".kdbx", ".keyring", ".ovpn", ".save", ".sav", ".srm", ".dxvk-cache"} {
-		if strings.HasSuffix(s, suffix) {
-			return true
-		}
+	switch path.Ext(s) {
+	case ".p12", ".pfx", ".key", ".kdb", ".keystore", ".jks", ".secret", ".wallet", ".env", ".vdf", ".gpg", ".pgp", ".pem", ".kdbx", ".keyring", ".ovpn", ".save", ".sav", ".srm", ".dxvk-cache":
+		return true
 	}
 	return false
 }
 
-func (v *volume) allowed(p string) bool {
+// Check rules that depend on the complete path, even when the parent
+// already passed. The returned folded path still needs component checks.
+func (v *volume) checkPath(p string) (string, bool) {
 	if !validPath(p) {
-		return false
+		return "", false
 	}
 	if p == "/" {
-		return true
+		return "/", true
 	}
 	if within(p, "/home") && p != "/home" && !within(p, v.home) {
-		return false
+		return "", false
 	}
 	for _, x := range v.excluded {
 		if within(p, x) {
-			return false
+			return "", false
 		}
 	}
 	folded := strings.ToLower(p)
 	for _, x := range maskedRoots {
 		if within(folded, x) {
-			return false
+			return "", false
 		}
 	}
-	for _, name := range strings.Split(folded[1:], "/") {
+	return folded, true
+}
+
+func (v *volume) allowed(p string) bool {
+	folded, ok := v.checkPath(p)
+	if !ok || folded == "/" {
+		return ok
+	}
+	for name := range strings.SplitSeq(folded[1:], "/") {
 		if blockedName(name) {
 			return false
 		}
@@ -120,15 +139,22 @@ func (v *volume) allowed(p string) bool {
 }
 
 func (v *volume) mutable(p string) bool {
+	return v.mutationError(p) == nil
+}
+
+func (v *volume) mutationError(p string) error {
+	if !v.allowed(p) {
+		return syscall.ENOENT
+	}
 	if p == "/" || p == "/.Trashes" || within(v.home, p) {
-		return false
+		return syscall.EPERM
 	}
 	for _, x := range v.excluded {
 		if within(x, p) {
-			return false
+			return syscall.EPERM
 		}
 	}
-	return v.allowed(p)
+	return nil
 }
 
 func openVolume(source, home string, exclusions []string) (*volume, error) {

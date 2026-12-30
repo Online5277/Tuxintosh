@@ -51,6 +51,8 @@ static pid_t g_audio_owner = 0;  // the process that opened the speaker (audiomx
 int g_port = kDefaultPort;
 bool g_dual_panel = false;
 bool g_unpaced = false;  // Tuxintosh: optional throughput measurements.
+bool g_early_readback = false;
+bool g_prepare_scanout = false;
 int g_refresh_hz = kPanelDefaultHz;  // Tuxintosh: shared with the shell.
 
 // Tuxintosh: copied before the first guest program. No truncation or

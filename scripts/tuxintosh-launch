@@ -235,6 +235,10 @@ def begin_gpu(addr, verbose, selected, portal_dir=None):
         env.setdefault("MALLOC_ARENA_MAX", "8")
         env.setdefault("MALLOC_MMAP_THRESHOLD_", "262144")
     if portal_dir is not None:
+        # Reuse completed imports only on tested hardware. The layer also
+        # requires open-file-description identity and the exact same layout.
+        if selected["TUX_GPU_VENDOR"] == "nvidia":
+            env.setdefault("TUX_REUSE_IMPORT", "1")
         env.update(VK_LAYER_PATH=str(HERE / "bin/linux-portal"),
                    VK_INSTANCE_LAYERS="VK_LAYER_TUXINTOSH_portal",
                    TUXINTOSH_PORTAL_LAYER="1",
@@ -634,6 +638,45 @@ def desktop_scope():
     return False
 
 
+def bridge_feedback(panel, manager, portal_dir):
+    """Keep feedback private to this boot. The selected display mode wins."""
+    for env in panel, manager:
+        env.pop("TUX_PANEL_TIMING_SOCKET", None)
+    manager.pop("TUX_PANEL_TIMING_LOG", None)
+    panel.pop("TUX_PROTECT_LOG", None)
+    mode = manager.pop("TUX_PROTECT", "")
+    panel.pop("TUX_PROTECT", None)
+    if mode not in ("observe", "adaptive"):
+        manager.pop("TUX_PROTECT_LOG", None)
+        return manager
+    dual = panel.get("TUX_DUAL_DISPLAY") == "1"
+    manager["TUX_DUAL_DISPLAY"] = "1" if dual else "0"
+    manager["TUX_PROTECT"] = "observe" if dual else mode
+    # The per-launch socket directory is created with mode 0700 and removed
+    # after the two children exit. No global address, daemon or disk logging.
+    panel["TUX_PANEL_TIMING_SOCKET"] = manager["TUX_PANEL_TIMING_SOCKET"] = str(portal_dir / "pace.sock")
+    return manager
+
+
+def prefer_panel_egl(env):
+    """Probe the real XCB desktop GL path before committing the panel to EGL."""
+    if ("QT_XCB_GL_INTEGRATION" in env or env.get("TUX_PANEL_HOST_IMMEDIATE") != "1"
+            or env.get("TUX_PANEL_EGL", "1") != "1"):
+        return
+    # The Vulkan device can differ from Qt's renderer on hybrid systems.
+    # Qt cannot retry another integration after creating QApplication.
+    # Use the same binary and leave the inherited environment alone on error.
+    try:
+        probe = subprocess.run([APP, "--check-nvidia-egl"],
+                               env=dict(env, QT_XCB_GL_INTEGRATION="xcb_egl"),
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=2, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if probe.returncode == 0:
+        env["QT_XCB_GL_INTEGRATION"] = "xcb_egl"
+
+
 def run_desktop(args, monitor, lock, previous):
     # A dedicated login can outlive its XWayland display. Keep XCB for
     # relative input and permit Qt to use that login's Wayland compositor
@@ -645,7 +688,8 @@ def run_desktop(args, monitor, lock, previous):
         if os.environ.get("TUX_RECOVER_WAYLAND") == "1":
             platform = "wayland"
     env = dict(os.environ, QT_QPA_PLATFORM=platform)
-    for key in ("TUX_DUAL_DISPLAY","TUX_CAPTURE_PIPE","TUX_MAC_ROOT","TUX_LINUX_MOUNT","TUX_BRIDGE_DIR"):
+    for key in ("TUX_DUAL_DISPLAY","TUX_CAPTURE_PIPE","TUX_MAC_ROOT","TUX_LINUX_MOUNT","TUX_BRIDGE_DIR",
+                "TUX_PANEL_TIMING_SOCKET"):
         env.pop(key, None)
     env.pop("APFELKERN_SOFTWARE", None)
     selected = None
@@ -663,6 +707,13 @@ def run_desktop(args, monitor, lock, previous):
         except (OSError, RuntimeError) as exc:
             if not args.display_only:
                 note(f"{exc}. Using the original display mode.")
+    # The outer Wayland compositor owns scanout. Let a paced 72 Hz Mac
+    # issue its completed image without waiting on a second XWayland clock.
+    # Limit this to the Qt client, never the applications or the GPU service.
+    paced_xcb = (selected and selected.get("TUX_GPU_VENDOR") == "nvidia" and
+                  os.environ.get("XDG_SESSION_TYPE") == "wayland" and
+                  os.environ.get("WAYLAND_DISPLAY") and platform.startswith("xcb") and
+                  args.rate == 72 and not args.unpaced)
     cmd = [APP, "--scratch", SCRATCH, "--shutdown-on-close",
            "--panel", args.size, "--refresh", str(args.rate)]
     if dedicated and args.primary:
@@ -748,6 +799,14 @@ def run_desktop(args, monitor, lock, previous):
                     note(f"PC inventory partially unavailable: {exc}")
                 if args.diagnostic:
                     cmd.extend(["--kernel-arg=--log", "--kernel-arg=frames"])
+                # Lab switch, independent of the uncapped benchmark. The
+                # display link and sender keep the requested refresh rate.
+                if not args.unpaced and os.environ.get("TUX_EARLY_READBACK") == "1":
+                    cmd.append("--kernel-arg=--early-readback")
+                elif (not args.unpaced and args.rate == 72 and
+                      selected.get("TUX_GPU_VENDOR") == "nvidia" and
+                      os.environ.get("TUX_PREPARE_SCANOUT", "1") == "1"):
+                    cmd.append("--kernel-arg=--prepare-scanout")
                 if args.unpaced:
                     cmd.append("--unpaced")
                     env["__GL_SYNC_TO_VBLANK"] = "0"
@@ -778,8 +837,10 @@ def run_desktop(args, monitor, lock, previous):
                              "--root", str(DEFAULT_ROOT), "--package", str(HERE.parent),
                              "--socket-dir", str(portal_dir), "--panel", args.size,
                              "--rate", str(args.rate), "--watch-pid", str(os.getpid())],
-                            env=dict(graphics_environment(os.environ, selected), TUX_SESSION_DIR=str(desktop.run) if desktop else "",
-                                TUX_LINUX_MOUNT=str(desktop.mount) if desktop else ""),
+                            env=bridge_feedback(env, dict(
+                                graphics_environment(os.environ, selected),
+                                TUX_SESSION_DIR=str(desktop.run) if desktop else "",
+                                TUX_LINUX_MOUNT=str(desktop.mount) if desktop else ""), portal_dir),
                             stdin=subprocess.DEVNULL)
                     except OSError as exc:
                         note(f"Linux application service unavailable: {exc}")
@@ -866,6 +927,13 @@ def run_desktop(args, monitor, lock, previous):
                 resources.enter_context(bridge_context(DEFAULT_ROOT, HERE / "bin/TuxBridge", env))
             except (OSError, ValueError) as exc:
                 note(f"Apple shortcuts and extended clipboard unavailable: {exc}")
+        if paced_xcb and host is not None and not closing:
+            env.setdefault("TUX_PANEL_HOST_IMMEDIATE", "1")
+            if env["TUX_PANEL_HOST_IMMEDIATE"] == "1":
+                env.setdefault("__GL_SYNC_TO_VBLANK", "0")
+            prefer_panel_egl(env)
+        if closing:
+            return 1
         window = subprocess.Popen(cmd, env=env)
         window_fd = os.pidfd_open(window.pid)
         resources.callback(os.close, window_fd)

@@ -60,6 +60,7 @@ class PanelLink : public QObject {
   quint32 sequence_ = 0;
   quint16 port_ = 0;
   bool wanted_ = false;
+  bool directRead_ = false;
   bool native_ = false, directImages_ = false, negotiated_ = false;
   bool queriedRelative_ = false, relative_ = false, hostMotion_ = false;
   bool dual_ = false, secondary_ = false, pixelMotion_ = false;

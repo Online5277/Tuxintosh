@@ -35,6 +35,8 @@
 #include <map>
 #include <set>
 #include <sys/file.h>
+#include <sys/inotify.h>
+#include "protection.h"
 #include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
@@ -134,6 +136,7 @@ struct Window {
     bool metadata=true, published=false, dma=false, retry=false;
     bool redrawQueued=false, sentOnCommit=false, dismissed=false, popupGrab=false;
     qint64 seq=0,sent=0;
+    uint64_t commits=0;
 };
 struct Portal : QObject {
     int bridge=-1,input=-1,next=1,keyboard=0,mouse=0;
@@ -407,6 +410,48 @@ struct Portal : QObject {
         dragOrigin=nullptr;
         dragSource.clear();
     }
+    // Wake on atomic file publication when the normal FIFO is unavailable
+    // or saturated. Always drain the older FIFO packets before the files.
+    int inputWatch=-1,inputTicks=0;
+    void watchInput(){
+        int fd=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
+        if(fd<0)return;
+        auto path=QByteArray("/proc/self/fd/")+QByteArray::number(input);
+        if(inotify_add_watch(fd,path.constData(),IN_MOVED_TO|IN_CLOSE_WRITE)<0){close(fd);return;}
+        inputWatch=fd;
+        auto* n=new QSocketNotifier(fd,QSocketNotifier::Read,this);
+        connect(n,&QSocketNotifier::activated,this,[this,n]{
+            alignas(inotify_event) char buf[4096];
+            const auto used=read(inputWatch,buf,sizeof(buf));
+            if(used<0 && (errno==EAGAIN || errno==EINTR))return;
+            bool lost=used<=0,ready=false;
+            for(ssize_t p=0;p<used;){
+                auto* ev=reinterpret_cast<const inotify_event*>(buf+p);
+                lost|=ev->mask&(IN_IGNORED|IN_UNMOUNT|IN_Q_OVERFLOW);
+                if(ev->len && !strncmp(ev->name,"in-",3))ready=true;
+                p+=sizeof(*ev)+ev->len;
+            }
+            if(lost){n->setEnabled(false);close(inputWatch);inputWatch=-1;}
+            if(lost || ready){readEvents();readInput();wl_display_flush_clients(comp.display());}
+        });
+    }
+    SurfacePacing pacing;
+    QWaylandSurface* deferredSurface(unsigned hz){
+        if(!pacing.enabled())return nullptr;
+        if(windows.size()==1){
+            auto& w=windows.begin()->second;
+            auto* s=w.surface.data();
+            if(s && s->hasContent() && w.published && w.id==keyboard && !w.minimized &&
+               w.top && !w.top->parentToplevel() && !w.popup && !w.container &&
+               s->primaryView()==w.view && w.view && w.view->output()==output &&
+               qint64(w.size.width())*w.size.height()*3>=qint64(screenSize.width())*screenSize.height()){
+                const bool pending=!QWaylandSurfacePrivate::get(s)->frameCallbacks.isEmpty();
+                return pacing.defer(w.id,w.seq,w.commits,pending,hz) ? s : nullptr;
+            }
+        }
+        pacing.defer(0,0,0,false,hz);
+        return nullptr;
+    }
     QTimer tick;
     int frameClock=-1;
     QSocketNotifier* frameNotifier=nullptr;
@@ -498,7 +543,10 @@ struct Portal : QObject {
             connect(t,&QObject::destroyed,this,[this,id]{remove(id);});
             attachChildren(w);
             // QWaylandOutput sends its own wl_surface.enter when the primary view maps.
-            configure(w,target);
+            // X11 clients have already chosen their window size. A nonzero
+            // initial xdg configure makes the satellite resize an existing
+            // drawable to the portal default (even before it is mapped).
+            configure(w,w.satellite ? QSize(0,0) : target);
             fprintf(stderr,"wayland toplevel %d created\n",id);
         });
         connect(shell,&QWaylandXdgShell::popupCreated,this,[this](QWaylandXdgPopup* p,QWaylandXdgSurface* x){
@@ -536,6 +584,7 @@ struct Portal : QObject {
             pointerPosition=pt;pointerMove(i->second.view,pt,pt);
         });
         fifo=eventPipe(input);
+        watchInput();
         unlinkat(bridge,"cursor.json",0);
         if(fifo>=0){
             auto* n=new QSocketNotifier(fifo,QSocketNotifier::Read,this);
@@ -546,10 +595,19 @@ struct Portal : QObject {
         // The interval in milliseconds (e.g. 14 for 72 Hz) drifts from the
         // advertised output rate. A periodic monotonic timer keeps its phase
         // through ordinary scheduling jitter, without a polling loop.
-        const auto pump=[this]{
+        const auto pump=[this,hz]{
             if(stopping){QCoreApplication::exit(stopping==2?70:0);return;}
-            readEvents();readInput();pointer.tick();
-            output->frameStarted();
+            readEvents();
+            // Periodic safety scan, or original per-tick scan if the watch fails.
+            if(inputWatch<0 || inputTicks--<=0){readInput();inputTicks=hz-1;}
+            pointer.tick();
+            if(auto* skip=deferredSurface(hz)){
+                // Mark callbacks eligible as in QWaylandOutput::frameStarted,
+                // except on this one surface. Commits and input are unaffected.
+                for(auto* s:comp.surfaces())
+                    if(s!=skip && s->primaryView() && s->primaryView()->output()==output)
+                        s->frameStarted();
+            }else output->frameStarted();
             for(auto& [id,w]:windows){
                 const auto sent=w.sent;
                 update(w);
@@ -592,6 +650,7 @@ struct Portal : QObject {
         }
     }
     ~Portal() override {
+        if(inputWatch>=0)close(inputWatch);
         if(frameNotifier)frameNotifier->setEnabled(false);
         if(frameClock>=0)close(frameClock);
         tick.stop();
@@ -640,6 +699,7 @@ struct Portal : QObject {
             auto it=windows.find(id);
             if(it==windows.end())return;
             auto& v=it->second;
+            ++v.commits;
             if(v.redrawQueued || !early(v))return;
             v.redrawQueued=true;
             QTimer::singleShot(0,this,[this,id]{
@@ -815,6 +875,7 @@ struct Portal : QObject {
             // takes focus. Never let it consume the next app's input.
             releaseButtons();clearPointerFocus();mouse=0;
         }
+        pacing.revoke();
         keyboard=id;
         if(configurePrevious && old && windows.count(old))configure(windows.at(old),windows.at(old).configured);
         if(id)configure(windows.at(id),windows.at(id).configured);
@@ -1039,6 +1100,11 @@ struct Portal : QObject {
             return;
         }
         if(op=="resize" && args.size()==4 && n[2]>=64 && n[2]<=4096 && n[3]>=32 && n[3]<=4096){
+            // AppKit may constrain the initial decorated window to the work
+            // area before its asynchronous fullscreen transition finishes.
+            // Do not resize a fullscreen swapchain to that transient size.
+            // Leaving fullscreen restores normal geometry via setMode().
+            if(w.full && QSize(n[2],n[3])!=screenSize)return;
             configure(w,{n[2],n[3]});return;
         }
         if(op=="key" && args.size()==4 && n[2]>0 && n[2]<=255 && (n[3]==0 || n[3]==1)){

@@ -80,11 +80,14 @@ struct GPU {
         std::vector<VkQueueFamilyProperties> families(count);vkGetPhysicalDeviceQueueFamilyProperties(physical,&count,families.data());
         for(uint32_t i=0;i<count;i++)if(families[i].queueFlags&VK_QUEUE_GRAPHICS_BIT){family=i;break;}
         check(family!=IGNORED,"no graphics queue");
-        const char *extensions[]={"VK_KHR_external_memory_fd","VK_EXT_external_memory_dma_buf","VK_EXT_image_drm_format_modifier","VK_EXT_queue_family_foreign"};
+        // The broker targets Vulkan 1.1. DRM modifier images depend on the
+        // format-list extension there, even when the driver supports 1.2+.
+        const char *extensions[]={"VK_KHR_external_memory_fd","VK_EXT_external_memory_dma_buf",
+            "VK_KHR_image_format_list","VK_EXT_image_drm_format_modifier","VK_EXT_queue_family_foreign"};
         float priority=1;VkDeviceQueueCreateInfo qc{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
         qc.queueFamilyIndex=family;qc.queueCount=1;qc.pQueuePriorities=&priority;
         VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-        dc.queueCreateInfoCount=1;dc.pQueueCreateInfos=&qc;dc.enabledExtensionCount=4;dc.ppEnabledExtensionNames=extensions;
+        dc.queueCreateInfoCount=1;dc.pQueueCreateInfos=&qc;dc.enabledExtensionCount=sizeof(extensions)/sizeof(*extensions);dc.ppEnabledExtensionNames=extensions;
         VK(vkCreateDevice(physical,&dc,nullptr,&dev));vkGetDeviceQueue(dev,family,0,&queue);
         getfd=(PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(dev,"vkGetMemoryFdKHR");
         fdprops=(PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(dev,"vkGetMemoryFdPropertiesKHR");

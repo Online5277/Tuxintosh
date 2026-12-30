@@ -19,6 +19,7 @@ import secrets
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import struct
 import subprocess
@@ -1859,6 +1860,318 @@ def stop_process(proc, grace=2.0):
             pass
 
 
+# Opt-in experiment. No environment is inherited by desktop apps. The shell
+# sends swap times to a private socket. Each Wayland display has its own
+# anonymous, per-launch socketpair. See wayland/protection.h for the layouts.
+PROTECTION_ENV = ("TUX_PROTECT", "TUX_PROTECT_LOG", "TUX_PANEL_TIMING_SOCKET",
+                  "TUX_PANEL_TIMING_LOG", "TUX_PROTECT_FD", "TUX_DUAL_DISPLAY")
+
+
+class FrameSource:
+    REPORT = struct.Struct("=7Q")   # ns, surface, generation, done, commits, grants, deferred
+    REQUEST = struct.Struct("=4Q")  # ns, surface, generation, temporary rate (0 cancels)
+
+    def __init__(self, number, channel):
+        self.number = number
+        self.channel = channel
+        self.history = []
+
+    def read(self, now):
+        for _ in range(8):
+            try:
+                packet = self.channel.recv(self.REPORT.size+1)
+            except BlockingIOError:
+                break
+            if len(packet) != self.REPORT.size:
+                raise ValueError("invalid or closed pacing channel")
+            row = self.REPORT.unpack(packet)
+            if self.history:
+                prev = self.history[-1]
+                if (row[1:3] != prev[1:3] or not 0 < row[0]-prev[0] <= 180_000_000 or
+                        any(a < b for a,b in zip(row[3:],prev[3:]))):
+                    self.history.clear()
+            self.history = (self.history+[row])[-4:]
+        if len(self.history)<3:
+            return None
+        first, last = self.history[0], self.history[-1]
+        span = last[0]-first[0]
+        if not last[1] or span<190_000_000 or not 0 <= now-last[0] < 200_000_000:
+            return None
+        rates = tuple(round((a-b)*1e9/span,1) for a,b in zip(last[3:],first[3:]))
+        return (self,last[1],last[2]), rates
+
+    def request(self, now, surface, generation, rate):
+        payload = self.REQUEST.pack(now,surface,generation,rate)
+        try:
+            return self.channel.send(payload,socket.MSG_DONTWAIT|socket.MSG_NOSIGNAL)==len(payload)
+        except OSError:
+            return False
+
+
+class PanelGuard:
+    """Single-output 72 Hz pilot. No global limit, no input or buffer stalls."""
+    def __init__(self):
+        self.panel = self.log = self.bound = self.sender = None
+        self.serial = self.last_seq = self.swap = self.received = 0
+        self.start = self.total = self.late = self.backed_up = 0
+        self.clean = self.reference = self.cooldown = self.stable = 0
+        self.owner = self.trial = self.pressure = None
+        self.bad = self.limit = self.changed = 0
+        self.adaptive = False
+        self.sources = set()
+
+    @staticmethod
+    def private_path(name):
+        p = Path(name)
+        s = p.parent.lstat()
+        if (not p.is_absolute() or not stat.S_ISDIR(s.st_mode) or
+                s.st_uid != os.getuid() or stat.S_IMODE(s.st_mode) != 0o700):
+            raise ValueError("insecure timing directory")
+        return p
+
+    @classmethod
+    def create(cls, manager):
+        env = {key:os.environ.pop(key,"") for key in PROTECTION_ENV}
+        if env["TUX_PROTECT"] not in ("observe","adaptive") or manager.rate!=72:
+            return None
+        guard = cls()
+        try:
+            guard.path = cls.private_path(env["TUX_PANEL_TIMING_SOCKET"])
+            guard.shell = manager.package / "runtime/bin/tuxintosh"
+            guard.parent = manager.watch_pid
+            guard.adaptive = (env["TUX_PROTECT"]=="adaptive" and env["TUX_DUAL_DISPLAY"]=="0")
+            guard.panel = socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM|socket.SOCK_NONBLOCK)
+            guard.panel.setsockopt(socket.SOL_SOCKET,socket.SO_PASSCRED,1)
+            guard.panel.bind(os.fspath(guard.path))
+            guard.bound = guard.path.lstat()
+            if env["TUX_PROTECT_LOG"]:
+                path = cls.private_path(env["TUX_PROTECT_LOG"])
+                fd = os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+                guard.log = os.fdopen(fd,"wb",buffering=0)
+            guard.event("adaptive" if guard.adaptive else "observe",time.monotonic_ns())
+            return guard
+        except (OSError,ValueError):
+            guard.close()
+            return None
+
+    def event(self, action, now, **fields):
+        if self.log:
+            record = {"ns":now,"event":action,"hz":self.limit,**fields}
+            if self.owner:
+                source,win,epoch = self.owner
+                record.update(launch=source.number,surface=win,epoch=epoch)
+            try:
+                if self.log.tell() < 4*1024*1024:
+                    self.log.write(json.dumps(record,separators=(",",":")).encode()+b"\n")
+            except OSError:
+                self.log.close()
+                self.log = None
+
+    def channel(self, inst):
+        host, child = socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET|socket.SOCK_NONBLOCK)
+        self.serial += 1
+        inst.feedback = FrameSource(self.serial,host)
+        self.sources.add(inst.feedback)
+        return child
+
+    def set_rate(self, now, rate, action):
+        source,win,epoch = self.owner
+        accepted = source.request(now,win,epoch,rate)
+        self.limit = rate if accepted else 0
+        if not accepted:
+            source.channel.close()  # compositor fails open on EOF
+        self.changed = now
+        if action!="renew":
+            self.bad = self.stable = 0
+        self.event(action if accepted else "disconnected",now)
+
+    def release(self, now, reason):
+        if self.limit:
+            self.set_rate(now,0,reason)
+            self.cooldown = now+2_000_000_000
+        self.owner = self.trial = None
+        self.bad = self.stable = 0
+
+    def close(self):
+        self.release(time.monotonic_ns(),"stop")
+        for source in self.sources:
+            source.channel.close()
+        self.sources.clear()
+        if self.panel:
+            self.panel.close()
+        if self.log:
+            self.log.close()
+        if self.bound:
+            try:
+                if os.path.samestat(self.path.lstat(),self.bound):
+                    self.path.unlink()
+            except OSError:
+                pass
+
+    def reset(self, now):
+        self.release(now,"timing-lost")
+        self.clean = self.start = self.swap = self.last_seq = self.received = 0
+        self.total = self.late = self.backed_up = 0
+
+    def drain(self, now):
+        # SO_PASSCRED authenticates the actual sender, even for an unbound
+        # datagram peer. Accept only the launcher's own shell process.
+        for _ in range(32):
+            try:
+                data,meta,flags,_ = self.panel.recvmsg(112,socket.CMSG_SPACE(12))
+            except BlockingIOError:
+                break
+            if flags or len(meta)!=1 or meta[0][:2]!=(socket.SOL_SOCKET,socket.SCM_CREDENTIALS):
+                raise ValueError("missing sender")
+            pid,uid,_ = struct.unpack("=iII",meta[0][2])
+            if uid!=os.getuid() or pid<=0 or (self.sender and pid!=self.sender):
+                raise ValueError("unknown sender")
+            now = max(now,time.monotonic_ns())
+            if not self.sender:
+                proc = Path("/proc")/str(pid)
+                parent = int((proc/"stat").read_bytes().rsplit(b") ",1)[1].split()[1])
+                if parent!=self.parent or not self.shell.samefile(proc/"exe"):
+                    raise ValueError("unrelated shell")
+                self.sender = pid
+            tag,head,seq,received,swap,active = data.split()
+            if tag!=b"T1" or head not in (b"0",b"1"):
+                raise ValueError("unsupported display")
+            if head==b"1":
+                if self.adaptive:
+                    self.release(now,"multiple-heads")
+                    self.adaptive = False
+                continue
+            seq,received,swap = int(seq),int(received),int(swap)
+            if (active!=b"1" or seq<=0 or not 0 < received <= swap or
+                    not 0 <= now-swap < 200_000_000 or swap-received>100_000_000):
+                self.reset(now)
+                continue
+            if (seq!=self.last_seq+1 or received<=self.received or
+                    not 0 < swap-self.swap < 100_000_000):
+                self.reset(now)
+            if self.swap:
+                self.total += 1
+                if swap-self.swap>=20_000_000:
+                    self.late += 1
+                    # A slow producer or static desktop is not panel overload.
+                    self.backed_up += int(received-self.received<20_000_000)
+            else:
+                self.start = swap
+            self.last_seq,self.received,self.swap = seq,received,swap
+        if self.swap and now-self.swap>=180_000_000:
+            self.reset(now)
+
+    def sample_pressure(self, now):
+        # Pressure is context, never a trigger. Storage and reclaim stalls
+        # disqualify this graphics experiment. No scheduling or cgroup writes.
+        row = tuple(int((Path("/proc/pressure")/name).read_bytes().splitlines()[0].split(b"total=")[1])
+                    for name in ("cpu","memory","io"))
+        prev,self.pressure = self.pressure,(now,row)
+        if not prev or not 0<now-prev[0]<650_000_000:
+            return None
+        return [round(1e5*(a-b)/(now-prev[0]),2) for a,b in zip(row,prev[1])]
+
+    def evaluate(self, now, count, candidate, pressure):
+        if self.total<10:
+            self.release(now,"insufficient-motion")
+            self.clean = 0
+            return
+        if not count and not self.late and self.total*1e9/(self.swap-self.start)>=65:
+            self.clean += self.swap-self.start
+            if self.clean>=500_000_000:
+                self.reference = now
+        else:
+            self.clean = 0
+        if not count and self.late:
+            self.reference = 0
+        if count!=1 or not candidate or not pressure or min(pressure)<0 or max(pressure[1:])>=2:
+            self.release(now,"ambiguous-or-stalled")
+            self.event("observe",now,frames=self.total,late=self.late,queue_late=self.backed_up,
+                       clients=count,psi_pct=pressure)
+            return
+        owner,rates = candidate
+        if owner!=self.owner:
+            self.release(now,"owner-changed")
+            self.owner = owner
+        done,commits,grants,deferred = rates
+        self.event("sample",now,frames=self.total,late=self.late,queue_late=self.backed_up,
+                   published=done,commits=commits,grants=grants,deferred=deferred,psi_pct=pressure)
+        # One source commit per granted callback. Never penalize independent,
+        # blocked or low-frequency producers. Publication is a progress hint.
+        # Direct leases can be published before the GPU has sampled the image.
+        if (min(done,commits,grants)<0.90*(self.limit or 72) or grants+deferred<65 or
+                abs(grants-commits)>4 or abs(done-commits)>6):
+            self.release(now,"not-cooperative")
+            return
+        ratio = self.late/self.total
+        if self.trial:
+            previous,work,late,total = self.trial
+            late += self.late
+            total += self.total
+            if now-self.changed < 500_000_000:
+                self.trial = previous,work,late,total
+                return
+            if not (deferred>0 and commits<=work-2 and late/total<=previous-0.04):
+                self.release(now,"no-benefit")
+                return
+            self.event("benefit",now)
+            self.trial = None
+        if not self.late:
+            self.stable += self.swap-self.start
+        else:
+            self.stable = 0
+        if self.limit and self.stable>=1_000_000_000:
+            if self.limit>=66:
+                self.release(now,"recovered")
+            else:
+                self.set_rate(now,self.limit+6,"ease")
+            return
+        self.bad = self.bad+1 if self.backed_up>=2 else 0
+        if self.bad>=2 and now>=self.cooldown:
+            self.bad = 0
+            if not self.limit and (not self.reference or now-self.reference>30_000_000_000):
+                self.event("no-unloaded-reference",now)
+                return
+            if not self.adaptive:
+                self.event("would-pace",now,target=66)
+            elif (self.limit or 72)>16:
+                self.trial = ratio,commits,0,0
+                self.set_rate(now,(self.limit or 72)-6,"trial")
+                return
+        if self.limit and now-self.changed>=1_000_000_000:
+            if self.late and not self.backed_up:
+                self.release(now,"producer-slow")
+            else:
+                self.set_rate(now,self.limit,"renew")
+
+    def tick(self, instances):
+        now = time.monotonic_ns()
+        try:
+            self.drain(now)
+            apps = [i for i in instances if not i.meta.get("_session")]
+            now = time.monotonic_ns()
+            candidate = None
+            for inst in apps:
+                if inst.feedback:
+                    try:
+                        candidate = inst.feedback.read(now)
+                    except (OSError,ValueError):
+                        self.sources.discard(inst.feedback)
+                        inst.feedback.channel.close()
+                        inst.feedback = None
+                        candidate = None
+            if self.owner and (len(apps)!=1 or not candidate or candidate[0]!=self.owner):
+                self.release(now,"source-lost")
+            if self.swap-self.start>=250_000_000:
+                self.evaluate(now,len(apps),candidate,self.sample_pressure(now))
+                self.start = self.swap
+                self.total = self.late = self.backed_up = 0
+            return True
+        except (OSError,ValueError,IndexError,struct.error):
+            self.close()
+            return False
+
+
 class Instance:
     def __init__(self, app_id, meta, portal, comp_rt, app_rt):
         self.app_id = app_id
@@ -1868,6 +2181,7 @@ class Instance:
         self.app_rt = app_rt
         self.broker = None
         self.compositor = None
+        self.feedback = None
         self.client = None
         self.satellite = None
         self.logs = {}
@@ -1915,6 +2229,7 @@ class Manager:
             if not (PORTAL / name).is_file():
                 raise ValueError(f"{name} is missing from {PORTAL}")
         self.instances = {}
+        self.guard = PanelGuard.create(self)
         self.session_portals = None
         self.services = runpy.run_path(str(HERE/"app-services.py"))["Services"](
             self.root, self._log, atomic_write)
@@ -2004,7 +2319,7 @@ class Manager:
 
     def _base_env(self):
         env = os.environ.copy()
-        for key in REMOVE_ENV:
+        for key in (*REMOVE_ENV,*PROTECTION_ENV):
             env.pop(key, None)
         # The launcher selects the render node and clears conflicting offload
         # settings. The broker, compositor and clients must use the same ICD.
@@ -2054,6 +2369,13 @@ class Manager:
                 pass
 
     def _terminate_children(self, inst):
+        if inst.feedback:
+            if self.guard and self.guard.owner and self.guard.owner[0] is inst.feedback:
+                self.guard.release(time.monotonic_ns(),"client-exit")
+            if self.guard:
+                self.guard.sources.discard(inst.feedback)
+            inst.feedback.channel.close()
+            inst.feedback = None
         self.services.remove(inst)
         if inst.meta.get("_session") and self.session_portals is not None:
             self.session_portals.close()
@@ -2129,6 +2451,8 @@ class Manager:
         comp_rt = self.runtime_root / f"display-{app_id}"
         app_rt = self.runtime_root / f"app-{app_id}"
         inst = Instance(app_id, meta, portal, comp_rt, app_rt)
+        if self.guard and not meta.get("_session"):
+            self.guard.release(time.monotonic_ns(),"client-launch")
         self.instances[app_id] = inst
         self.services.window(inst,owner)
         try:
@@ -2202,15 +2526,27 @@ class Manager:
             tail = self._tail(inst.logs["broker"])
             self._fail(inst, f"The GPU portal service did not start.\n{tail}".strip())
             return
+        pacing = None
+        if self.guard and not meta.get("_session"):
+            try:
+                pacing = self.guard.channel(inst)
+            except OSError:
+                self.guard.close()
+                self.guard = None
         try:
+            display_env = dict(comp_env,TUX_PROTECT_FD=str(pacing.fileno())) if pacing else comp_env
             compositor = subprocess.Popen(
                 [str(PORTAL / "tuxintosh-wayland"), str(portal)], stdin=subprocess.DEVNULL,
-                stdout=display_log, stderr=subprocess.STDOUT, env=comp_env,
+                stdout=display_log, stderr=subprocess.STDOUT, env=display_env,
+                pass_fds=(pacing.fileno(),) if pacing else (),
                 cwd=str(self.package), start_new_session=True, close_fds=True)
         except OSError as exc:
             display_log.close()
             self._fail(inst, f"Could not start the Wayland display: {exc}")
             return
+        finally:
+            if pacing:
+                pacing.close()
         inst.compositor = compositor
         display_log.close()
         deadline = time.monotonic() + 6.0
@@ -2562,6 +2898,8 @@ class Manager:
                 if self.actions:
                     try:self.actions.pump()
                     except (OSError,ValueError,RuntimeError) as exc:self._log("File request failed: "+type(exc).__name__)
+                if self.guard and not self.guard.tick(self.instances.values()):
+                    self.guard = None
                 self.services.tick(time.monotonic())
                 # Leave .start files intact until the portal has acquired its
                 # name. Still honour teardown and advance all service probes.
@@ -2575,6 +2913,8 @@ class Manager:
                 time.sleep(0.08)
         finally:
             self._log("manager stopping")
+            if self.guard:
+                self.guard.close()
             self.services.close()
             # Keep service UI available through normal application teardown.
             if DIALOG_ID in self.instances:

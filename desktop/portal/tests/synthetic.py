@@ -89,7 +89,9 @@ with tempfile.TemporaryDirectory(prefix="portal-test-") as tmp:
                 wait(lambda:info(1)['title']=='Pasted')
             pipe.write(b'1 focus 0\n2 focus 1\n2 fullscreen 1\n')
             wait(lambda:info(2)['fullscreen'])
-            pipe.write(b'2 close\n')
+            # A late resize from the decorated AppKit window must not
+            # invalidate the swapchain while entering fullscreen.
+            pipe.write(b'2 resize 1184 658\n2 close\n')
         output = client.communicate(timeout=3)[0].decode()
         print(output,end='')
         assert [o for o in output.splitlines() if o.startswith('axis ') or o=='unlocked']==[
@@ -101,6 +103,7 @@ with tempfile.TemporaryDirectory(prefix="portal-test-") as tmp:
         assert output.count('sent-clipboard')==1 and output.count('received-clipboard')==1
         assert output.count('delta')==1 and 'delta 1.50 -2.25' in output and 'unlocked' in output
         assert 'fullscreen 1184 720' in output and 'close 1' in output
+        assert 'fullscreen 1184 658' not in output
         wait(lambda:not list(base.glob('win-*.json')))
         print('PASS independent toplevels, server decoration negotiation, popup, subsurface, IPC, focus, lock, cancel, title, activation, text clipboard, fullscreen, close')
     finally:

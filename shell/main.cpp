@@ -21,7 +21,9 @@
 
 #include "Configuration.h"
 #include "ConfigurationDialog.h"
+#include "GpuPanel.h"
 #include "MainWindow.h"
+#include "PanelUpload.h"
 #include "ReplugWatch.h"
 #include "panel_link.h"
 
@@ -115,17 +117,25 @@ void showFullscreen(QMainWindow& window, QPointer<QScreen> target) {
 int main(int argc, char** argv) {
   // The top-level backing store and shared OpenGL contexts can be created
   // while Qt starts. Give them the same interval as the panel widget.
+  bool unpaced = false;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--") == 0) break;
     if (std::strcmp(argv[i], "--kernel-arg") == 0) { ++i; continue; }
     if (std::strcmp(argv[i], "--unpaced") != 0 && std::strcmp(argv[i], "--uncapped") != 0) continue;
+    unpaced = true;
+    break;
+  }
+  if (panel::swapInterval(unpaced) == 0) {
     QSurfaceFormat format = QSurfaceFormat::defaultFormat();
     format.setSwapInterval(0);
     QSurfaceFormat::setDefaultFormat(format);
-    QCoreApplication::setAttribute(Qt::AA_CompressHighFrequencyEvents, false);
-    break;
+    if (unpaced) QCoreApplication::setAttribute(Qt::AA_CompressHighFrequencyEvents, false);
   }
   QApplication app(argc, argv);
+  // The XCB GL integration is fixed for the lifetime of QApplication.
+  // A probe never opens a window, touches the Mac root or boots a guest.
+  if (argc == 2 && std::strcmp(argv[1], "--check-nvidia-egl") == 0)
+    return GpuPanel::supportsNvidiaEgl() ? 0 : 1;
   QApplication::setOrganizationName(QStringLiteral("Tuxintosh"));
   QApplication::setApplicationName(QStringLiteral("Tuxintosh"));
   QApplication::setDesktopFileName(QStringLiteral("tuxintosh"));

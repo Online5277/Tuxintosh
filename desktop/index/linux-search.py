@@ -353,6 +353,88 @@ class Notifications:
             except FileNotFoundError:pass
         os.close(self.fd)
 
+class ScanPressure:
+    """Optional yield points between completed background work slices only.
+
+    PSI counters are cumulative microseconds. Check system memory and I/O
+    stalls. For CPU contention, only count time when the desktop group had
+    runnable work and *none* of it was executing. A busy client alone is
+    insufficient. Missing CPU accounting leaves the memory/I/O policy intact.
+    """
+    def __init__(self):
+        self.prev=None
+        self.next=self.busy=self.calm=0
+        self.slow=self.severe=False
+        self.cpu=self.desktop_cpu() if os.environ.get('TUX_INDEX_CPU','1')=='1' else None
+
+    @staticmethod
+    def desktop_cpu():
+        try:
+            with open('/proc/self/cgroup','rb') as f:
+                for line in f:
+                    if line.startswith(b'0::/'):
+                        path=line[4:].rstrip(b'\n').decode('ascii')
+                        if ('..' not in path.split('/') and not path.startswith('/') and
+                                re.fullmatch(r'tuxintosh-desktop-[0-9]+-[0-9a-f]{10}\.scope',path.split('/')[-1])):
+                            return Path('/sys/fs/cgroup')/path/'cpu.pressure'
+        except (OSError,ValueError):pass
+        return None
+
+    def cpu_wait(self):
+        if self.cpu is not None:
+            try:
+                with self.cpu.open('rb') as f:
+                    for line in f:
+                        if line.startswith(b'full '):return int(line.split(b'total=',1)[1])
+            except (OSError,ValueError,IndexError):pass
+            self.cpu=None
+        return None
+
+    @staticmethod
+    def totals():
+        def read(kind):
+            with open('/proc/pressure/'+kind,'rb') as f:
+                line=f.readline(256)
+            if not line.startswith(b'some '):raise ValueError('unknown PSI counter')
+            return int(line.split(b'total=',1)[1])
+        return read('memory'),read('io')
+
+    def delay(self,started,now):
+        if now>=self.next:
+            self.next=now+.25
+            try:mem,io=self.totals()
+            except (OSError,ValueError,IndexError):
+                self.prev=None
+                self.slow=self.severe=False
+                self.busy=self.calm=0
+                self.next=now+5
+                return 0
+            cpu=self.cpu_wait()
+            prev,self.prev=self.prev,(now,mem,io,cpu)
+            if not prev or not 0<now-prev[0]<=1 or mem<prev[1] or io<prev[2]:
+                self.busy=self.calm=0
+                self.slow=self.severe=False
+                return 0
+            span=(now-prev[0])*1e6
+            mem=(mem-prev[1])/span
+            io=(io-prev[2])/span
+            cpu=(cpu-prev[3])/span if cpu is not None and prev[3] is not None and cpu>=prev[3] else 0
+            # In the mixed render / encode tests the desktop lost 4–5% of
+            # wall time to CPU contention. A 72 Hz producer alone stayed
+            # near 1%. Require two samples in the middle to reject spikes.
+            self.busy=self.busy+1 if mem>=.02 or io>=.05 or cpu>=.02 else 0
+            # Exit after two clear windows, or four moderately quieter
+            # windows. A mid-range reading must not latch the slower mode.
+            self.calm=0 if self.busy else self.calm+(2 if mem<.01 and io<.03 and cpu<.01 else 1)
+            self.severe=mem>=.10 or io>=.20 or cpu>=.04
+            if self.busy>=2 or self.severe:self.slow=True
+            elif self.calm>=4:self.slow=self.severe=False
+        # Aim for one part work to three parts rest during
+        # severe stalls. Watch events still interrupt the delay immediately.
+        elapsed=max(0,now-started)
+        if self.severe:return min(.096,3*elapsed)
+        return min(.048,elapsed) if self.slow else 0
+
 class Writer:
     def __init__(self,tree,path,stop,watch,scan_seconds):
         self.tree,self.path,self.stop,self.watch=tree,path,stop,watch
@@ -373,7 +455,9 @@ class Writer:
         self.initial=True
         self.text_pages=None
         self.retry_text=0
+        self.text_empty=False
         self.idle=IdlePages()
+        self.pressure=ScanPressure() if os.environ.get('TUX_INDEX_YIELD','1')=='1' else None
     def enqueue(self,path,urgent=False):
         if path in self.pending:return
         self.pending.add(path)
@@ -490,9 +574,14 @@ class Writer:
             self.fresh.clear()
     def insert(self,items):
         if not items:return
+        self.text_empty=False
         with self.db:
             self.db.executemany('INSERT INTO entry(path,parent,name,kind,size,mtime,ctime,ino,content) VALUES (?,?,?,?,?,?,?,?,?)',items)
     def documents(self,limit=128):
+        # This writer owns the catalog. Only insert() can queue more text
+        # while it is running. Keep an empty result until the next insert,
+        # without touching the database on every quiet scan or idle wake.
+        if self.text_empty:return False
         if self.text_pages is not None:
             if time.monotonic()<self.retry_text:return False
             pages=self.db.execute('PRAGMA page_count').fetchone()[0]
@@ -504,7 +593,9 @@ class Writer:
                     self.retry_text=time.monotonic()+30
                     return False
         rows=self.db.execute('SELECT id,path,size,mtime,ctime,ino FROM entry WHERE content=1 LIMIT ?',(limit,)).fetchall()
-        if not rows:return False
+        if not rows:
+            self.text_empty=True
+            return False
         until=time.monotonic()+.044
         parents={};words=[];snippets=[];progress=[]
         try:
@@ -593,7 +684,12 @@ class Writer:
                     self.next=float('inf')
                 self.changed(self.watch.read(0))
                 self.reconcile(t)
-                until=time.monotonic()+.024
+                started=time.monotonic()
+                # Shorter background slices bound bursts of FUSE requests.
+                # A pending edit keeps its normal processing budget. The
+                # next delay is still proportional to time actually worked.
+                background=not self.priority and self.pressure and self.pressure.slow
+                until=started+(.008 if background else .024)
                 parents={}
                 try:
                     while (self.priority or self.q) and time.monotonic()<until and not self.stop.is_set():
@@ -609,8 +705,15 @@ class Writer:
                 self.active=bool(self.priority or self.q or docs or self.dirty or self.followup)
                 if self.active:self.idle.activity()
                 else:self.idle.release(self.db)
-                if not self.priority and not self.q and not docs:
-                    wake=time.monotonic()+.25
+                # No open scan descriptors or SQLite write transaction here.
+                # Yield only the crawler. Edits wake it through the existing
+                # change socket. The query/feed workers and Finder keep running.
+                queued=bool(self.priority or self.q or docs)
+                delay=0
+                if queued and self.pressure and not self.db.in_transaction:
+                    delay=self.pressure.delay(started,time.monotonic())
+                if not queued or delay:
+                    wake=time.monotonic()+(delay if queued else .25)
                     if self.dirty:wake=min(wake,self.due)
                     if self.followup:wake=min(wake,min(self.followup.values()))
                     self.changed(self.watch.read(max(0,wake-time.monotonic())))

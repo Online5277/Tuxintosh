@@ -68,6 +68,20 @@ static void unbind_global(void* ptr,struct wl_registry* r,uint32_t n){(void)ptr;
 static const struct wl_registry_listener registry_listener={bind_global,unbind_global};
 static void ping(void* data,struct xdg_wm_base* wm,uint32_t serial){(void)data;xdg_wm_base_pong(wm,serial);}
 static const struct xdg_wm_base_listener pong={ping};
+// Cooperative producer. The fixture buffer stays immutable and only a new
+// frame callback can cause the next submission. Count those at the source.
+static struct wl_buffer *fixture;
+static void draw_frame(void *data,struct wl_callback *callback,uint32_t stamp){
+    static const struct wl_callback_listener events={draw_frame};
+    (void)data;(void)stamp;
+    if(callback)wl_callback_destroy(callback);
+    struct wl_surface *s=windows[0].surface;
+    wl_surface_attach(s,fixture,0,0);
+    wl_surface_damage(s,0,0,180,110);
+    wl_callback_add_listener(wl_surface_frame(s),&events,NULL);
+    wl_surface_commit(s);
+    puts("+");
+}
 static void on_configure(void* ptr,struct xdg_surface* x,uint32_t serial){
     struct Window* w=ptr;
     if(x)xdg_surface_ack_configure(x,serial);
@@ -88,6 +102,7 @@ static void on_configure(void* ptr,struct xdg_surface* x,uint32_t serial){
     uint32_t format=(index&1)?WL_SHM_FORMAT_XRGB8888:WL_SHM_FORMAT_ARGB8888;
     struct wl_buffer* buf=wl_shm_pool_create_buffer(pool,0,width,height,stride,format);
     wl_shm_pool_destroy(pool);
+    if(w==windows)fixture=buf;
     wl_surface_attach(w->surface,buf,0,0);wl_surface_damage(w->surface,0,0,width,height);
     wl_surface_commit(w->surface);w->mapped=1;
 }
@@ -230,6 +245,14 @@ int main(int argc,char **argv){
     assert(wl_display_roundtrip(display)>=0);
     assert(comp && shell && shm && seat && constraints && manager);
     xdg_wm_base_add_listener(shell,&pong,NULL);
+    if(argc==2 && !strcmp(argv[1],"callback")){
+        new_window(0);
+        while(!windows[0].mapped)assert(wl_display_dispatch(display)>=0);
+        draw_frame(NULL,NULL,0);
+        while(!done)assert(wl_display_dispatch(display)>=0);
+        wl_display_disconnect(display);
+        return 0;
+    }
     if(pointer_test){
         pointer_lifecycle();
         wl_display_disconnect(display);

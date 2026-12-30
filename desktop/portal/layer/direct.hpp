@@ -2,6 +2,8 @@
 #pragma once
 #include <drm_fourcc.h>
 #include <bit>
+#include <cstdlib>
+#include <cstdio>
 
 // Import a Wayland client's single-plane BGRA DMA-BUF directly on the
 // receiving Vulkan device. No staging VkBuffer, CPU map or format conversion.
@@ -16,8 +18,20 @@ static bool directCopy(VkDevice d,PFN_vkGetDeviceProcAddr gdp,VkCommandBuffer cm
     FN(GetImageMemoryRequirements);FN(BindImageMemory);FN(CmdPipelineBarrier);
     FN(GetMemoryFdPropertiesKHR);FN(CmdCopyImage);
 #undef FN
+    static const bool cache=[]{
+        const char* v=std::getenv("TUX_REUSE_IMPORT");
+        return v && v[0]=='1' && !v[1];
+    }();
+    auto cur=cache?takeImport(d,f,family,fd):Upload{};
+    if(cur){
+        close(fd);fd=-1;
+        static std::atomic<unsigned> hits{0};
+        auto n=++hits;
+        if(n<=3 || (n%240==0 && std::getenv("TUXINTOSH_PORTAL_TRACE")))
+            std::fprintf(stderr,"portal-transfer: reused DMA-BUF import count=%u\n",n);
+    }else{
     const auto dma=VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-    auto cur=std::make_shared<Import>(d);cur->destroyImage=DestroyImage;cur->freeMem=FreeMemory;
+    cur=std::make_shared<Import>(d);cur->destroyImage=DestroyImage;cur->freeMem=FreeMemory;
     VkSubresourceLayout plane{};plane.offset=f.lo;plane.rowPitch=f.hi;
     VkImageDrmFormatModifierExplicitCreateInfoEXT drm{};
     drm.sType=VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
@@ -44,9 +58,15 @@ static bool directCopy(VkDevice d,PFN_vkGetDeviceProcAddr gdp,VkCommandBuffer cm
     imp.pNext=&dedicated;imp.handleType=dma;imp.fd=fd;
     VkMemoryAllocateInfo alloc{};alloc.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     alloc.pNext=&imp;alloc.memoryTypeIndex=std::countr_zero(bits);alloc.allocationSize=req.size;
+    if(cache && uint64_t(length)<=Collector::maxBytes && fcntl(fd,1027 /* F_DUPFD_QUERY */,fd)==1){
+        cur->identity=fcntl(fd,F_DUPFD_CLOEXEC,3);
+        cur->description=f;
+        cur->family=family;
+    }
     if(AllocateMemory(d,&alloc,nullptr,&cur->memory)!=VK_SUCCESS)return false;
     fd=-1;
     if(BindImageMemory(d,cur->image,cur->memory,0)!=VK_SUCCESS)return false;
+    }
     VkImageMemoryBarrier bar{};bar.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     bar.image=cur->image;bar.srcQueueFamilyIndex=VK_QUEUE_FAMILY_FOREIGN_EXT;bar.dstQueueFamilyIndex=family;
     bar.oldLayout=VK_IMAGE_LAYOUT_GENERAL;bar.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -54,7 +74,7 @@ static bool directCopy(VkDevice d,PFN_vkGetDeviceProcAddr gdp,VkCommandBuffer cm
     bar.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
     CmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&bar);
     VkImageCopy copy{};copy.srcSubresource=copy.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
-    copy.extent=ci.extent;
+    copy.extent={f.w,f.h,1};
     CmdCopyImage(cmd,cur->image,bar.newLayout,dest,layout,1,&copy);
     std::swap(bar.srcAccessMask,bar.dstAccessMask);std::swap(bar.oldLayout,bar.newLayout);
     std::swap(bar.srcQueueFamilyIndex,bar.dstQueueFamilyIndex);

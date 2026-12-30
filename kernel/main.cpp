@@ -192,6 +192,8 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--gpu-glass")) gpu_glass = true;
     else if (!strcmp(argv[i], "--unpaced")) hostlink::g_unpaced = true;
+    else if (!strcmp(argv[i], "--prepare-scanout")) hostlink::g_prepare_scanout = true;
+    else if (!strcmp(argv[i], "--early-readback")) hostlink::g_early_readback = true;
     else if (!strcmp(argv[i], "--gpu-record") && i + 1 < argc) gpu_record = argv[++i];
     else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) gpu_host = argv[++i];
     else if (!strcmp(argv[i], "--image-volumes")) tuxintosh::disk::enabled = true;  // Tuxintosh

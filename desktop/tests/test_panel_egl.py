@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Verify panel launch settings without a display or Mac."""
+import os
+from pathlib import Path
+import runpy
+import subprocess
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+
+launch = runpy.run_path(str(Path(__file__).resolve().parents[2]/"scripts/tuxintosh-launch"))
+prefer = launch["prefer_panel_egl"]
+
+
+class PanelEgl(unittest.TestCase):
+    def test_panel_defaults_require_a_running_gpu_and_fresh_socket(self):
+        run = launch["run_desktop"]
+        gpu = dict(TUX_GPU_VENDOR="nvidia", TUX_GPU_ICD="/fixture.json")
+        source = dict(TUX_DESKTOP="0", TUX_PANEL_TIMING_SOCKET="/stale",
+                      XDG_SESSION_TYPE="wayland", WAYLAND_DISPLAY="fixture")
+        for mode in ("display-only", "gpu-failed", "accelerated"):
+            args = SimpleNamespace(display_only=mode == "display-only", software=False, gpu="auto",
+                                   rate=72, unpaced=False, size="1920x1080", diagnostic=False,
+                                   secondary=None, apps_only=False)
+            start = Mock(side_effect=RuntimeError() if mode == "gpu-failed" else None)
+            with (self.subTest(mode=mode), patch.dict(os.environ, source, clear=True),
+                  patch.dict(run.__globals__, signal=Mock(), note=Mock(), desktop_scope=Mock(),
+                             select_gpu=Mock(return_value=gpu), begin_gpu=start, stop=Mock(),
+                             default_pages=Mock(return_value=True), SCRATCH=Mock()),
+                  patch.object(Path, "is_file", lambda p: p.name == "reims-graphics"),
+                  patch.object(runpy, "run_path", side_effect=OSError),
+                  patch.object(os, "open"), patch.object(os, "close"),
+                  patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0)),
+                  patch.object(subprocess, "Popen", side_effect=StopIteration) as window):
+                # Stop at the launch boundary before Qt or the guest can start.
+                with self.assertRaises(StopIteration):
+                    run(args, None, Mock(), [])
+                self.assertEqual(start.called, mode != "display-only")
+                self.assertEqual(window.call_args.args[0][0], launch["APP"])
+                env = window.call_args.kwargs["env"]
+                self.assertNotIn("TUX_PANEL_TIMING_SOCKET", env)
+                for key, value in (("TUX_PANEL_HOST_IMMEDIATE", "1"), ("__GL_SYNC_TO_VBLANK", "0"),
+                                   ("QT_XCB_GL_INTEGRATION", "xcb_egl")):
+                    self.assertEqual(env.get(key), value if mode == "accelerated" else None)
+
+    def test_select_only_for_the_panel_on_success(self):
+        env = {"TUX_PANEL_HOST_IMMEDIATE": "1", "QT_QPA_PLATFORM": "xcb;wayland"}
+        with patch.object(subprocess, "run") as run:
+            run.return_value.returncode = 0
+            prefer(env)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], [launch["APP"], "--check-nvidia-egl"])
+            self.assertEqual(run.call_args.kwargs["timeout"], 2)
+            candidate = run.call_args.kwargs["env"]
+            self.assertIsNot(candidate, env)
+            self.assertEqual(candidate, env)
+            self.assertEqual(env["QT_XCB_GL_INTEGRATION"], "xcb_egl")
+
+    def test_preserve_overrides(self):
+        for option in ({"QT_XCB_GL_INTEGRATION": "xcb_glx"}, {"QT_XCB_GL_INTEGRATION": ""},
+                       {"TUX_PANEL_HOST_IMMEDIATE": "0"}, {"TUX_PANEL_EGL": "0"}):
+            env = {"TUX_PANEL_HOST_IMMEDIATE": "1", **option}
+            before = env.copy()
+            with patch.object(subprocess, "run") as run:
+                prefer(env)
+                run.assert_not_called()
+                self.assertEqual(before, env)
+
+    def test_failed_probe_keeps_default_driver(self):
+        for failure in (1, -6, OSError(), subprocess.TimeoutExpired("probe", 2)):
+            env = {"TUX_PANEL_HOST_IMMEDIATE": "1"}
+            with patch.object(subprocess, "run") as run:
+                if isinstance(failure, int):
+                    run.return_value.returncode = failure
+                else:
+                    run.side_effect = failure
+                prefer(env)
+                self.assertNotIn("QT_XCB_GL_INTEGRATION", env)
+
+
+if __name__ == "__main__":
+    unittest.main()

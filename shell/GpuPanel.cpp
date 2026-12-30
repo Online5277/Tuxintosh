@@ -8,6 +8,7 @@
 #include <QOpenGLContext>
 #include <QtMath>
 #include "PanelView.h"
+#include "PanelUpload.h"
 
 namespace {
 // Old launcher overrides remain valid until explicitly replaced, even by 0.
@@ -31,26 +32,46 @@ void main() {
   vec3 s = texture(picture, uv).rgb;
   color = vec4(bgrx != 0 ? s.bgr : s, 1.0);
 })";
+
+QSurfaceFormat panelFormat(bool unpaced) {
+  QSurfaceFormat format;
+  format.setRenderableType(QSurfaceFormat::OpenGL);
+  format.setVersion(3, 3);
+  format.setProfile(QSurfaceFormat::CoreProfile);
+  format.setSwapInterval(panel::swapInterval(unpaced));
+  return format;
+}
+
+QByteArray rendererName(const QSurfaceFormat& format, bool requireEgl) {
+  QOpenGLContext probe;
+  probe.setFormat(format);
+  if (!probe.create() || probe.isOpenGLES() || probe.format().version() < qMakePair(3, 3)) return {};
+#if QT_CONFIG(egl)
+  if (requireEgl && !probe.nativeInterface<QNativeInterface::QEGLContext>()) return {};
+#else
+  if (requireEgl) return {};
+#endif
+  QOffscreenSurface surface;
+  surface.setFormat(probe.format());
+  surface.create();
+  if (!surface.isValid() || !probe.makeCurrent(&surface)) return {};
+  const QByteArray name(reinterpret_cast<const char*>(probe.functions()->glGetString(GL_RENDERER)));
+  probe.doneCurrent();
+  return name;
+}
+}
+
+bool GpuPanel::supportsNvidiaEgl() {
+  return QGuiApplication::platformName() == "xcb" &&
+         rendererName(panelFormat(false), true).startsWith("NVIDIA ");
 }
 
 GpuPanel* GpuPanel::create(PanelView* view) {
   if (rendererOption("TUXINTOSH_SOFTWARE", "APFELKERN_SOFTWARE") ||
       QGuiApplication::platformName() == "offscreen" || QGuiApplication::platformName() == "minimal")
     return nullptr;
-  QSurfaceFormat format;
-  format.setRenderableType(QSurfaceFormat::OpenGL);
-  format.setVersion(3, 3);
-  format.setProfile(QSurfaceFormat::CoreProfile);
-  format.setSwapInterval(view->unpaced_ ? 0 : 1);
-  QOpenGLContext probe;
-  probe.setFormat(format);
-  if (!probe.create() || probe.isOpenGLES() || probe.format().version() < qMakePair(3, 3)) return nullptr;
-  QOffscreenSurface surface;
-  surface.setFormat(probe.format());
-  surface.create();
-  if (!surface.isValid() || !probe.makeCurrent(&surface)) return nullptr;
-  const QByteArray name(reinterpret_cast<const char*>(probe.functions()->glGetString(GL_RENDERER)));
-  probe.doneCurrent();
+  const QSurfaceFormat format = panelFormat(view->unpaced_);
+  const QByteArray name = rendererName(format, false);
   const bool software = name.contains("llvmpipe") || name.contains("softpipe") ||
                         name.contains("Software Rasterizer");
   if (name.isEmpty() || (software && !rendererOption("TUXINTOSH_ALLOW_SOFTWARE_GL", "APFELKERN_ALLOW_SOFTWARE_GL")))
@@ -78,7 +99,8 @@ void GpuPanel::releaseGL() {
   if (!context()) return;
   makeCurrent();
   if (texture_) glDeleteTextures(1, &texture_);
-  texture_ = 0;
+  if (spare_) glDeleteTextures(1, &spare_);
+  texture_ = spare_ = 0;
   allocated_ = {};
   redraw_ = true;
   ready_ = false;
@@ -96,9 +118,13 @@ void GpuPanel::changed(const QRect& area) {
     if (dirty_.rectCount() > 8) dirty_ = dirty_.boundingRect();
   }
   update();
-  if (view_->unpaced_ && ready_ && isVisible()) {
-    // QWidget::repaint may defer an OpenGL child's composition until the next
-    // event-loop turn. Flush just this window's paint request in benchmark mode.
+  // The host can service a complete image immediately without unpacing
+  // the guest. Keep ordinary damage coalesced, especially cursor motion.
+  static const bool eager = qEnvironmentVariableIntValue("TUX_PANEL_EAGER") == 1;
+  if ((view_->unpaced_ || (eager && area == view_->image_.rect())) &&
+      ready_ && isVisible()) {
+    // Limit this to the existing top-level paint request. Never pump
+    // unrelated input or process other windows' events recursively.
     QCoreApplication::sendPostedEvents(window(), QEvent::UpdateRequest);
   }
 }
@@ -115,19 +141,26 @@ void GpuPanel::initializeGL() {
     emit failed();
     return;
   }
-  glGenTextures(1, &texture_);
-  glBindTexture(GL_TEXTURE_2D, texture_);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  texture_ = createTexture();
   bgrxLocation_ = program_->uniformLocation("bgrx");
   // The sampler's default texture unit is zero.
   redraw_ = true;
   ready_ = true;
 }
 
+GLuint GpuPanel::createTexture() {
+  GLuint texture = 0;
+  glGenTextures(1, &texture);
+  glBindTexture(GL_TEXTURE_2D, texture);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  return texture;
+}
+
 void GpuPanel::paintGL() {
+  view_->timing_.beginPaint();
   glDisable(GL_SCISSOR_TEST);
   glDisable(GL_BLEND);
   glDisable(GL_DEPTH_TEST);
@@ -149,24 +182,48 @@ void GpuPanel::paintGL() {
     glClear(GL_COLOR_BUFFER_BIT);
   }
   glActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D, texture_);
   glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-  if (allocated_ != image.size()) {
+  view_->timing_.beginUpload();
+  const bool resized = allocated_ != image.size();
+  if (resized && spare_) {
+    glDeleteTextures(1, &spare_);
+    spare_ = 0;
+  }
+  bool rotated = panel::canRotate(rotate_, allocated_, image.size(), dirty_);
+  bool initialized = false;
+  if (rotated && !spare_) {
+    spare_ = createTexture();
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, image.width(), image.height(), 0,
+                 GL_RGBA, GL_UNSIGNED_BYTE, image.constBits());
+    // If optional storage is unavailable, update the original as usual.
+    if (glGetError() != GL_NO_ERROR) {
+      if (spare_) glDeleteTextures(1, &spare_);
+      spare_ = 0;
+      rotate_ = rotated = false;
+    } else {
+      initialized = true;
+    }
+  }
+  if (rotated) std::swap(texture_, spare_);
+  glBindTexture(GL_TEXTURE_2D, texture_);
+  if (resized) {
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, image.width(), image.height(), 0,
                  GL_RGBA, GL_UNSIGNED_BYTE, image.constBits());
     allocated_ = image.size();
-  } else if (!dirty_.isEmpty()) {
+  } else if (!initialized && !dirty_.isEmpty()) {
     glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(image.bytesPerLine() / 4));
     for (const QRect& area : std::as_const(dirty_))
       glTexSubImage2D(GL_TEXTURE_2D, 0, area.x(), area.y(), area.width(), area.height(),
                       GL_RGBA, GL_UNSIGNED_BYTE, image.constScanLine(area.y()) + 4 * area.x());
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
   }
+  const bool full = dirty_.rectCount() == 1 && dirty_.boundingRect() == image.rect();
+  view_->timing_.endUpload(resized || full, rotated);
   glViewport(x, y, viewport.width(), viewport.height());
   QOpenGLVertexArrayObject::Binder binding(&vao_);
   program_->bind();
   program_->setUniformValue(bgrxLocation_, image.format() == QImage::Format_RGB32 ? 1 : 0);
-  if (reset || (dirty_.rectCount() == 1 && dirty_.boundingRect() == image.rect())) {
+  if (reset || full) {
     glDrawArrays(GL_TRIANGLES, 0, 3);
   } else {
     // Expand by one source texel for GL_LINEAR, round outwards in physical
@@ -184,6 +241,7 @@ void GpuPanel::paintGL() {
     }
     glDisable(GL_SCISSOR_TEST);
   }
+  if (flush_) glFlush();
   dirty_ = QRegion();
   redraw_ = false;
   viewport_ = viewport;
@@ -199,7 +257,7 @@ void GpuPanel::paintGL() {
     reported_ = true;
     const auto name = QString::fromLatin1(reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
     qInfo().noquote() << "Tuxintosh OpenGL display" << name << image.size();
-    qInfo() << "Tuxintosh swap interval requested" << (view_->unpaced_ ? 0 : 1)
+    qInfo() << "Tuxintosh swap interval requested" << panel::swapInterval(view_->unpaced_)
             << "context" << context()->format().swapInterval()
             << "Qt default" << QSurfaceFormat::defaultFormat().swapInterval();
     emit renderer(name);

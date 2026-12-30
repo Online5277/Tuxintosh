@@ -4,6 +4,7 @@
 // keyboard into the link's input messages.
 #pragma once
 #include "HostCapture.h"
+#include "PanelTiming.h"
 #include "RelativeInput.h"
 #include <QAbstractNativeEventFilter>
 #include <QElapsedTimer>
@@ -113,6 +114,7 @@ class PanelView : public QWidget, private QAbstractNativeEventFilter {
   bool f6Down_ = false;
   bool f5Down_ = false;
   bool hostCursorHidden_ = false;
+  PanelTiming timing_;
   QElapsedTimer clock_;
   qint64 sampleNs_ = 0, lastPresentNs_ = -1, intervalNs_ = 0;
   quint64 delivered_ = 0, sampled_ = 0, painted_ = 0, presented_ = 0;

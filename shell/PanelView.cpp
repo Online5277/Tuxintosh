@@ -16,6 +16,7 @@
 #include <QMimeData>
 #include <QUrl>
 #include <QWheelEvent>
+#include <QWindow>
 
 #include "PanelLink.h"
 #include "GpuPanel.h"
@@ -227,6 +228,8 @@ PanelView::PanelView(PanelLink* link, bool unpaced, QWidget* parent, PanelView* 
   if (gpu_ || unpaced_) link_->enableNativeFrames(gpu_ != nullptr);
   if (!gpu_) return;
   connect(gpu_, &QOpenGLWidget::frameSwapped, this, &PanelView::framePresented);
+  if (timing_.staging())
+    connect(gpu_, &QOpenGLWidget::aboutToCompose, this, [this] { timing_.composing(); });
   connect(gpu_, &GpuPanel::renderer, this, &PanelView::rendererChanged);
   connect(gpu_, &GpuPanel::failed, this, [this] {
     if (!gpu_) return;
@@ -298,12 +301,18 @@ void PanelView::positionOverlay() {
 // coalesced into one draw. Count that draw once, only when it reaches a swap.
 // Resizing, exposing the window and repainting the label do not add frames.
 void PanelView::framePainted() {
+  if (gpu_) timing_.painted(image_.width(), image_.height());
   if (!sampleTimer_.isActive() || painted_ == delivered_) return;
   painted_ = delivered_;
   ++drawn_;
 }
 
 void PanelView::framePresented() {
+  if (timing_.pending() && gpu_ && on_ && !image_.isNull()) {
+    const QWindow* top = window()->windowHandle();
+    timing_.swapped(secondary_, isVisible() && top && top->isExposed() &&
+                    top->windowState() != Qt::WindowMinimized);
+  }
   if (!sampleTimer_.isActive() || !on_ || image_.isNull() || presented_ == painted_) return;
   presented_ = painted_;
   ++rendered_;
@@ -358,6 +367,7 @@ void PanelView::setFrame(const QImage& image) {
              QByteArrayView(reinterpret_cast<const char*>(image.constBits()), image.sizeInBytes()));
     return;
   }
+  if (gpu_) timing_.received();
   const bool resized = image.size() != image_.size();
   image_ = image;
   repaintArea(image_.rect(), resized);
@@ -370,6 +380,7 @@ void PanelView::setPatch(QSize canvas, QRect area, QByteArrayView bytes) {
     image_ = QImage(canvas, QImage::Format_RGB32);
   }
   if (image_.isNull()) return;
+  if (gpu_) timing_.received();
   const int stride = 4 * area.width();
   auto* dst = image_.scanLine(area.y()) + 4 * area.x();
   const qsizetype pitch = image_.bytesPerLine();
@@ -420,7 +431,7 @@ void PanelView::resizeEvent(QResizeEvent* e) {
 void PanelView::setPower(bool on) {
   if (on && !on_) requestCapture();
   on_ = on;
-  if (!on) releaseInput();
+  if (!on) { timing_.clear(); releaseInput(); }
   refreshHostCursor();
   positionOverlay();
   if (gpu_) gpu_->update();
@@ -428,6 +439,7 @@ void PanelView::setPower(bool on) {
 }
 
 void PanelView::clear() {
+  timing_.clear();
   releaseInput();
   if (gpu_) gpu_->hide();
   image_ = QImage();

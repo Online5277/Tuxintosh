@@ -143,6 +143,36 @@ func TestPolicyAndResolver(t *testing.T) {
 	}
 }
 
+func TestListingPolicyAndFreshLinks(t *testing.T) {
+	f := createFixture(t)
+	dir := f.source + docs + "/Kit"
+	must(t, os.Mkdir(dir, 0700))
+	n := lookup(t, f.dir, "Kit")
+	visible := []string{"abc", "authorship", "example.key.txt", "月報.txt"}
+	hidden := []string{"pfx", ".hg", "AUTH", "notes_SeCrEt.txt", "backup.KEY", "x.dxvk-cache", "a\nb", "\xff"}
+	for _, name := range append(visible, hidden...) {
+		must(t, os.WriteFile(dir+"/"+name, nil, 0600))
+	}
+	if got := list(t, n); !reflect.DeepEqual(got, visible) {
+		t.Fatalf("unexpected visible names %q", got)
+	}
+	for _, name := range hidden {
+		if _, e := n.Lookup(ctx, name, &fuse.EntryOut{}); e == 0 {
+			t.Fatalf("lookup disclosed %q", name)
+		}
+	}
+	// The same directory must reflect a host-side change in link count.
+	other := f.source + docs + "/second"
+	must(t, os.Link(dir+"/abc", other))
+	if got := list(t, n); !reflect.DeepEqual(got, visible[1:]) {
+		t.Fatalf("hard link remained visible %q", got)
+	}
+	must(t, os.Remove(other))
+	if got := list(t, n); !reflect.DeepEqual(got, visible) {
+		t.Fatalf("restored file missing %q", got)
+	}
+}
+
 func TestRealOperationsOnFixture(t *testing.T) {
 	f := createFixture(t)
 	must(t, f.dir.Access(ctx, unix.W_OK))

@@ -5,6 +5,9 @@
 #include <QtEndian>
 #include <cstring>
 #include <algorithm>
+#include <cerrno>
+#include <sys/socket.h>
+#include <netinet/in.h>
 
 #include "panel_link.h"
 
@@ -17,6 +20,12 @@ PanelLink::PanelLink(QObject* parent) : QObject(parent) {
   connect(&socket_, &QTcpSocket::connected, this, [this] {
     socket_.setSocketOption(QAbstractSocket::LowDelayOption, 1);
     resetInput();
+    sockaddr_in peer{};
+    socklen_t len = sizeof peer;
+    directRead_ = native_ && !qEnvironmentVariableIntValue("TUX_PANEL_BUFFERED") &&
+        !getpeername(socket_.socketDescriptor(), reinterpret_cast<sockaddr*>(&peer), &len) &&
+        len == sizeof peer && peer.sin_family == AF_INET &&
+        peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && peer.sin_port == htons(port_);
     emit connectedChanged(true);
   });
   connect(&socket_, &QTcpSocket::disconnected, this, [this] { emit connectedChanged(false); });
@@ -39,6 +48,8 @@ void PanelLink::stop() {
 void PanelLink::resetInput() {
   receiving_ = displayed_[0] = displayed_[1] = QImage();
   secondary_ = false;
+  if (directRead_) socket_.setReadBufferSize(0);
+  directRead_ = false;
   patchBytes_.clear();
   negotiated_ = queriedRelative_ = relative_ = hostMotion_ = false;
   pixelMotion_ = false;
@@ -123,6 +134,10 @@ bool PanelLink::beginMessage() {
     payloadSize_ = static_cast<qsizetype>(area_.width()) * area_.height() * 4;
     patchBytes_.resize(payloadSize_);
   }
+  // Keep small patches on Qt's normal buffered path. For large native
+  // images let Qt wake us for a small prefix, then read the rest in place.
+  if (directRead_ && bgrx && payloadSize_ >= 4 * 1024 * 1024)
+    socket_.setReadBufferSize(256);
   return true;
 }
 
@@ -137,7 +152,21 @@ void PanelLink::read() {
                                  std::min<qint64>(socket_.bytesAvailable(), payloadSize_ - payloadRead_));
     if (n <= 0) return;
     payloadRead_ += n;
+    // After Qt has drained its entire buffer, fill the rest of a validated
+    // image directly. Stay within this payload, never skip a header or wait
+    // for bytes. Resume on the next readyRead if the writer falls behind.
+    if (directRead_ && socket_.readBufferSize() && payloadRead_ < payloadSize_ &&
+        !socket_.bytesAvailable()) {
+      const auto bytes = recv(socket_.socketDescriptor(), dst + payloadRead_,
+                              payloadSize_ - payloadRead_, MSG_DONTWAIT);
+      if (bytes > 0) payloadRead_ += bytes;
+      else if (bytes < 0 && errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR) {
+        directRead_ = false;
+        socket_.setReadBufferSize(0);
+      }
+    }
     if (payloadRead_ != payloadSize_) continue;
+    if (directRead_ && socket_.readBufferSize()) socket_.setReadBufferSize(0);
     payloadRead_ = payloadSize_ = 0;
     if (area_.isEmpty()) {
       receiving_.swap(displayed_[secondary_]);

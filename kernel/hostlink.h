@@ -82,6 +82,8 @@ namespace idroid::hostlink {
 inline constexpr int kDefaultPort = 27042;
 extern bool g_dual_panel;  // TUX_DUAL_DISPLAY=1, read once in the dedicated session.
 extern bool g_unpaced;  // Tuxintosh: no artificial wait in the native panel or display pipe.
+extern bool g_early_readback;
+extern bool g_prepare_scanout;
 extern int g_port;        // --panel-port; 0: no socket
 extern int g_refresh_hz;  // --refresh: the panel's refresh rate
 
@@ -196,10 +198,37 @@ class PanelPacer {
   uint64_t next_ = 0, remainder_ = 0;
 };
 
+// One readback dispatch batch per head per virtual refresh. A transaction that
+// arrives between ticks may start immediately, but it uses that interval's
+// slot. No accumulated credits after idle, and no sliding-deadline drift.
+struct PanelReadbackSlot {
+  uint64_t last = 0;
+  int rate = 0;
+  static uint64_t index(uint64_t now, int hz) {
+    constexpr uint64_t second = 1000000000;
+    return now / second * hz + now % second * hz / second;
+  }
+  bool available(uint64_t now, int hz) const {
+    return rate != hz || last != index(now, hz);
+  }
+  void take(uint64_t now, int hz) {
+    last = index(now, hz);
+    rate = hz;
+  }
+};
+
 // Tuxintosh: one-shot Intel VBL requests share the guest's absolute clock.
 // In benchmark mode a transaction can wake the worker early. Keep the original
 // deadline across those wakes so continuous submissions cannot starve the VBL.
 struct PanelVBlank {
+  // Overlap part of the transfer with the end of the current refresh.
+  // Leave most of the interval to render, even at very high refresh rates.
+  static uint64_t prepareAt(uint64_t deadline, int hz) {
+    const uint64_t third = 1000000000ull / (3 * hz);
+    const uint64_t lead = third < 4200000 ? third : 4200000;
+    return deadline > lead ? deadline - lead : 0;
+  }
+
   uint64_t due = 0, next = 0;
   int rate = 0;
 

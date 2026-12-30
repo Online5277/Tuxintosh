@@ -79,6 +79,53 @@ clang -fobjc-arc -fblocks -fno-modules tests/shm-staging.m -o shm-check \
 ./shm-check
 ```
 
+## Performance and recovery
+
+The Mac keeps its AppKit windows, Metal textures and normal display rate. On Linux, large native panel frames can be read straight into the validated image after draining the Qt buffer. To compare with the buffered receiver, set `TUX_PANEL_BUFFERED=1` before launch. The input FIFO stays active. A directory notification also wakes the compositor for file-based input, with periodic polling for recovery.
+
+The background file indexer spaces out scan batches during sustained memory or I/O pressure. Foreground searches and file notifications remain available. Set `TUX_INDEX_YIELD=0` to disable the extra delay for comparison.
+
+### Graphics 15
+
+The Linux volume now checks a directory's parent components once per listing. Each child still gets its own full-path exclusions, name check and pinned file descriptor. Lookups and mutations use the same policy with fewer repeated checks and allocations. The bridge keeps checking permissions, mount boundaries, symlinks and hard links on each operation. See the [volume tests](../volume/volume_test.go) for examples.
+
+The panel starts with a fresh timing socket address. The NVIDIA swap settings apply only when the GPU host starts successfully. This keeps the software fallback on its normal display clock. To exercise these startup paths without launching a desktop, run `python3 -IB desktop/tests/test_panel_egl.py` from the repository root.
+
+### Graphics 14
+
+The 72 Hz NVIDIA panel under XWayland now tries EGL when immediate presentation is enabled. A separate instance of the Qt host checks for an NVIDIA desktop OpenGL 3.3 context through EGL on an offscreen surface. It exits before starting a Mac. A failed check or two-second timeout leaves Qt's normal selection in place. The preference applies to the host panel only. Linux apps retain their own renderers and the Mac compositor still owns their windows. Set `TUX_PANEL_EGL=0` to skip this check. An explicit `QT_XCB_GL_INTEGRATION` always wins.
+
+The Linux indexer also watches CPU stalls within its own desktop scope when available. It checks at most four times a second during active work. Two consecutive samples with at least 2% full CPU stalls or one sample with at least 4% trigger shorter background slices and the existing interruptible delays. Queued home directories keep their normal slice. Pending file changes wake the worker. Large directories or document extraction may still take longer than one slice. Quiet intervals restore normal speed automatically. Set `TUX_INDEX_CPU=0` to retain only the memory and storage checks.
+
+### Graphics 13
+
+A superseded buffer that no consumer has claimed becomes eligible for a GPU snapshot after 36 ms. The newest unclaimed image still has 150 ms. Claimed buffers wait for the consumer's fence. If the release socket is full, the broker retries the acknowledgement without copying again.
+
+On NVIDIA the bridge can reuse up to four completed imports per Vulkan device for 250 ms each. Each buffer must be at most 12 MiB. The driver needs the same device, queue family, surface, session, layout and Linux open file description. If the kernel cannot confirm the identity, the bridge imports the buffer again. Set `TUX_REUSE_IMPORT=0` to disable reuse.
+
+At 72 Hz on NVIDIA, the display pipe begins readback up to 4.2 ms before the refresh boundary. Presentation and completions still wait for that boundary. Each display has a separate reader. Set `TUX_PREPARE_SCANOUT=0` to restore the previous timing. The early readback experiment below takes precedence.
+
+For an NVIDIA panel under XWayland at 72 Hz the Qt host can submit a complete frame directly to the outer compositor. The launcher enables this only after the GPU service starts. Set `TUX_PANEL_HOST_IMMEDIATE=0` to restore the extra swap wait. Neither option uncaps the Mac. The bridge keeps the Linux application's own rendering and synchronization settings.
+
+When memory or storage stalls are severe, the Linux file crawler waits up to 96 ms between completed batches. File notifications still wake it. The main cost is a longer background scan. `TUX_INDEX_YIELD=0` disables the adaptive waits.
+
+The following experiments are off by default. Change the launch environment for one run and unset the variables afterward.
+
+| Variable | Effect |
+|---|---|
+| `TUX_EARLY_READBACK=1` | Allow one early readback batch per display tick when new content arrives. This can change frame pacing. It leaves the Mac refresh clock in place. |
+| `TUX_PROTECT=observe` | Record timing decisions in memory without issuing pacing requests. Optional `TUX_PROTECT_LOG` selects a diagnostic file in a private directory. |
+| `TUX_PROTECT=adaptive` | On a single 72 Hz head, use repeated late frames and a cooperating surface's activity to trial slower frame callbacks. A second head forces observation. No global limit applies. |
+| `TUX_PANEL_TIMING_LOG` | Select a private file for host timing, activity and geometry. Limit the duration of a trace. |
+
+Callbacks are hints. A renderer may submit work independently of them. A request expires after two seconds without renewal. Missing feedback, a changed owner or failure to improve releases the request. The diagnostic field `published` measures a surface's publication sequence. Direct DMA images can be published before the consumer reads them. Only a separate GPU fence proves completion. Host swap times also leave physical display timing unmeasured.
+
+SurfaceHost accepts one pending upload per view and advances through increasing sequence numbers. When it successfully obtains a newer direct image, the broker can return earlier unused buffers from the same producer, session and surface. GPU-owned frames stay leased until completion. Without a consumer, the normal snapshot timeout still protects minimized windows.
+
+The launcher discards inherited timing socket addresses. Each bridge launch with feedback enabled gets a fresh private address.
+
+From the project root, run `python3 -IB desktop/tests/test_panel_egl.py`, `python3 -IB desktop/tests/test_panel_guard.py`, `python3 -IB desktop/tests/test_index_pressure.py` and `tests/panel_receive.sh` to check launcher fallback, recovery, index scheduling, fragmented transfers and reconnects. The receive test requires Bubblewrap (`bwrap`) and permission to create user and network namespaces for isolated loopback traffic. Compare paced motion and uncapped application throughput separately.
+
 ## Audio and screen sharing
 
 When the launcher offers an app-specific output, the process that owns the Mac windows plays that app's audio through Tuxintosh Speakers. All windows of one application share its audio. Closing the last window of a tray application keeps that output alive. The shared dialogs process never opens it. TuxBridge continues to observe master volume and handle the shared route. Older launchers can omit the app output.

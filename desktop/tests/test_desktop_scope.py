@@ -13,6 +13,24 @@ from unittest import mock
 launcher = Path(__file__).resolve().parents[2] / "scripts/tuxintosh-launch"
 
 
+class BridgeFeedback(unittest.TestCase):
+    def test_explicit_mode_and_private_address(self):
+        setup = runpy.run_path(str(launcher))["bridge_feedback"]
+        for mode, dual, expected in (("", "0", None), ("unknown", "0", None),
+                                     ("observe", "0", "observe"), ("adaptive", "0", "adaptive"),
+                                     ("adaptive", "1", "observe")):
+            with self.subTest(mode=mode, dual=dual):
+                panel = dict(TUX_DUAL_DISPLAY=dual, TUX_PANEL_TIMING_SOCKET="/stale",
+                             TUX_PROTECT=mode, TUX_PANEL_TIMING_LOG="panel", TUX_PROTECT_LOG="manager")
+                manager = setup(panel, dict(panel), Path("/private-boot"))
+                self.assertEqual(manager.get("TUX_PROTECT"), expected)
+                self.assertNotIn("TUX_PROTECT_LOG", panel)
+                self.assertNotIn("TUX_PANEL_TIMING_LOG", manager)
+                for env in panel, manager:
+                    self.assertEqual(env.get("TUX_PANEL_TIMING_SOCKET"),
+                                     "/private-boot/pace.sock" if expected else None)
+
+
 class DesktopScope(unittest.TestCase):
     def setUp(self):
         self.scope = runpy.run_path(str(launcher))["desktop_scope"]

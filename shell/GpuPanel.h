@@ -15,6 +15,7 @@ class PanelView;
 class GpuPanel final : public QOpenGLWidget, protected QOpenGLFunctions {
   Q_OBJECT
  public:
+  static bool supportsNvidiaEgl();
   static GpuPanel* create(PanelView* view);
   ~GpuPanel() override;
   void changed(const QRect& area);
@@ -30,10 +31,13 @@ class GpuPanel final : public QOpenGLWidget, protected QOpenGLFunctions {
  private:
   GpuPanel(PanelView* view, const QSurfaceFormat& format);
   void releaseGL();
+  GLuint createTexture();
   PanelView* view_;
   std::unique_ptr<QOpenGLShaderProgram> program_;
   QOpenGLVertexArrayObject vao_;
-  GLuint texture_ = 0;
+  GLuint texture_ = 0, spare_ = 0;
+  bool rotate_ = qEnvironmentVariableIntValue("TUX_PANEL_TEXTURE_RING") == 1;
+  const bool flush_ = qEnvironmentVariableIntValue("TUX_PANEL_FLUSH") == 1;
   QSize allocated_;
   QRegion dirty_;
   QRect viewport_;
