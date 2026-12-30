@@ -493,7 +493,11 @@ bool MainWindow::setup(const QString& testFolder, const QString& testPackage) {
   options_.rootFixed = false;
   apply(c);
   log(tr("shell: the new system is in %1").arg(assistant.root()));
-  if (assistant.startNow()) startKernel();
+  const QString firstRun = qEnvironmentVariable("TUX_SETUP_ROOT");
+  if (options_.shutdownOnClose && !firstRun.isEmpty() && assistant.root() == firstRun) {
+    // Ask the launcher to select the newly installed drivers before boot.
+    QCoreApplication::exit(assistant.startNow() ? 75 : 0);
+  } else if (assistant.startNow()) startKernel();
   return true;
 }
 

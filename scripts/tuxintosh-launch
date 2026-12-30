@@ -588,7 +588,13 @@ def main():
                            timeout=5, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError):
             note("Computer name migration skipped. Existing preferences retained.")
-    return supervise(args, monitor, lock)
+    first_run = not (DEFAULT_ROOT / "sbin/launchd").is_file()
+    status = supervise(args, monitor, lock)
+    # The assistant finished after GPU and bridge selection. Re-enter once
+    # with the new root, after the worker has released the exclusive lock.
+    if first_run and status == 75 and (DEFAULT_ROOT / "sbin/launchd").is_file():
+        os.execv(sys.executable, [sys.executable, "-I", *sys.argv])
+    return status
 
 
 def desktop_scope():
@@ -692,6 +698,10 @@ def run_desktop(args, monitor, lock, previous):
                 "TUX_PANEL_TIMING_SOCKET"):
         env.pop(key, None)
     env.pop("APFELKERN_SOFTWARE", None)
+    if not (DEFAULT_ROOT / "sbin/launchd").is_file():
+        env["TUX_SETUP_ROOT"] = str(DEFAULT_ROOT)
+    else:
+        env.pop("TUX_SETUP_ROOT", None)
     selected = None
     if args.software:
         env["TUXINTOSH_SOFTWARE"] = "1"
