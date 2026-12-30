@@ -25,6 +25,7 @@ struct DesktopPoint {
 };
 static QList<DesktopPoint> desktopPoints;
 PanelLink::PanelLink(QObject* parent) : QObject(parent) {}
+PanelLink::~PanelLink() = default;
 void PanelLink::sendKey(quint32 page, quint32 usage, bool down) { forwarded.append({page, usage, down}); }
 void PanelLink::sendPointer(float, float, quint32) {}
 void PanelLink::sendDesktopPointer(bool right, QSize panel, float x, float y, quint32 buttons) {
