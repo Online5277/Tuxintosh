@@ -2,6 +2,7 @@
 // Independent Wayland display. Only the buffers committed by its own clients
 // are published. No X11, desktop screen capture or existing display connection.
 #include <QtGui/QGuiApplication>
+#include <QtCore/QBuffer>
 #include <QtCore/QDir>
 #include <QtCore/QFile>
 #include <QtCore/QJsonDocument>
@@ -171,8 +172,12 @@ struct Portal : QObject {
         auto* resource=QWaylandSeatPrivate::get(static_cast<Portal*>(context)->seat)->add(client,id,int(version));
         // Qt 6.4 sends only capabilities. Newer clients wait for the
         // required seat name before requesting a pointer and keyboard.
+#if QT_VERSION < QT_VERSION_CHECK(6,5,0)
         if(resource && resource->handle && version>=WL_SEAT_NAME_SINCE_VERSION)
             wl_seat_send_name(resource->handle,"seat0");
+#else
+        Q_UNUSED(resource);
+#endif
     }
     // Qt's pointer implementation lacks frame boundaries as well. Finish
     // the departing client's leave even when the new focus is null.
@@ -203,6 +208,7 @@ struct Portal : QObject {
     }
     void clearPointerFocus(){
         hiddenPointer.clear();
+        imagePointer.clear();
         auto* previous=frameTarget();
         seat->setMouseFocus(nullptr);
         pointerFrame(previous);
@@ -241,21 +247,45 @@ struct Portal : QObject {
             };
             wl_resource_add_destroy_listener(handle,this);
         }
-    } dragSource, localDevice, hiddenPointer;
+    } dragSource, localDevice, hiddenPointer, imagePointer;
     uint32_t enterSerial=0;
-    enum class CursorMode { Normal, Camera, Confined, Hidden };
+    enum class CursorMode { Normal, Camera, Confined, Hidden, Image };
     struct CursorState {
         int id=0;
         CursorMode mode=CursorMode::Normal;
         QPointF position;
         QSize size;
+        QByteArray png;
         bool operator==(const CursorState&) const=default;
     } sentCursor;
+    // The focused client's own pointer image. A later commit to the same
+    // surface (an animated or late-loading cursor) replaces it.
+    QWaylandView cursorView;
+    QPoint cursorHotspot;
+    QByteArray cursorPng;
+    bool cursorAllowed=false;
+    void readCursorImage(){
+        if(!cursorView.surface() || !cursorView.advance())return;
+        cursorPng.clear();
+        const auto ref=cursorView.currentBuffer();
+        if(!ref.hasBuffer() || ref.isDestroyed() || !ref.isSharedMemory())return;
+        auto* shm=wl_shm_buffer_get(ref.wl_buffer());
+        if(!shm || ref.size().isEmpty() || ref.size().width()>128 || ref.size().height()>128)return;
+        wl_shm_buffer_begin_access(shm);
+        QBuffer out(&cursorPng);
+        if(!ref.image().save(&out,"PNG"))cursorPng.clear();
+        wl_shm_buffer_end_access(shm);
+    }
     uint32_t cursorRevision=0, cursorTime=0;
     void updateCursor(){
         // A lock consumes deltas. Confinement also uses the raw input path,
         // but the menu still needs a native pointer at its clipped position.
         CursorState state;
+        if(imagePointer.handle)readCursorImage();
+        else if(cursorView.surface()){
+            cursorView.setSurface(nullptr);
+            cursorPng.clear();
+        }
         auto i=windows.find(mouse);
         if(mouse && keyboard && i!=windows.end() && keyboard==root(mouse) &&
            i->second.published && !windows.at(keyboard).minimized &&
@@ -272,6 +302,12 @@ struct Portal : QObject {
             }
             if(state.mode!=CursorMode::Normal)state.id=mouse;
         }
+        // Menus and unfocused windows show their pointer image too.
+        auto* image=cursorView.surface();
+        if(!state.id && imagePointer.handle && image && !cursorPng.isEmpty() &&
+           mouse && i!=windows.end() && i->second.published && seat->mouseFocus()==i->second.view &&
+           i->second.surface && image->waylandClient()==i->second.surface->waylandClient())
+            state={mouse,CursorMode::Image,cursorHotspot,image->destinationSize(),cursorPng};
         if(!state.id){
             if(sentCursor.id && (unlinkat(bridge,"cursor.json",0)==0 || errno==ENOENT))
                 sentCursor={};
@@ -280,13 +316,16 @@ struct Portal : QObject {
         // Coalesce mouse reports at display cadence. Renew a stationary
         // lease independently of frame commits so a dead portal fails open.
         const uint32_t now=comp.currentTimeMsecs();
-        if(state==sentCursor && now-cursorTime<250)return;
+        // An image needs no lease: AppKit drops it when the pointer leaves.
+        if(state==sentCursor && (state.mode==CursorMode::Image || now-cursorTime<250))return;
         const char* mode=state.mode==CursorMode::Camera?"camera":
-                         state.mode==CursorMode::Hidden?"hidden":"confined";
+                         state.mode==CursorMode::Hidden?"hidden":
+                         state.mode==CursorMode::Image?"image":"confined";
         if(!++cursorRevision)++cursorRevision;
         QJsonObject obj{{"id",state.id},{"session",qint64(gpu.session)},
                         {"revision",qint64(cursorRevision)},{"mode",QLatin1String(mode)}};
-        if(state.mode==CursorMode::Confined){
+        if(state.mode==CursorMode::Image)obj["png"]=QString::fromLatin1(state.png.toBase64());
+        if(state.mode==CursorMode::Confined || state.mode==CursorMode::Image){
             obj["x"]=state.position.x();obj["y"]=state.position.y();
             obj["width"]=state.size.width();obj["height"]=state.size.height();
         }
@@ -329,6 +368,7 @@ struct Portal : QObject {
                !strcmp(wl_resource_get_class(msg->resource),"wl_pointer")){
                 portal->enterSerial=msg->arguments[0].u;
                 portal->hiddenPointer.clear();
+                portal->imagePointer.clear();
             }
             return;
         }
@@ -337,10 +377,13 @@ struct Portal : QObject {
         if(msg->arguments_count==4 && !strcmp(msg->message->name,"set_cursor") &&
            !strcmp(wl_resource_get_class(msg->resource),"wl_pointer")){
             auto* view=portal->seat->mouseFocus();
-            if(view && view->surface() && view->surface()->resource() &&
+            portal->cursorAllowed=view && view->surface() && view->surface()->resource() &&
                view->surface()->waylandClient()==wl_resource_get_client(msg->resource) &&
-               msg->arguments[0].u==portal->enterSerial)
+               msg->arguments[0].u==portal->enterSerial;
+            if(portal->cursorAllowed){
                 portal->hiddenPointer.set(msg->arguments[1].o?nullptr:msg->resource);
+                portal->imagePointer.set(msg->arguments[1].o?msg->resource:nullptr);
+            }
             return;
         }
         if(!strcmp(msg->message->name,"get_pointer") &&
@@ -467,10 +510,18 @@ struct Portal : QObject {
             connect(n,&QSocketNotifier::activated,this,[this]{readGpu();});
         }
         seat=comp.defaultSeat();
-#if QT_VERSION < QT_VERSION_CHECK(6,5,0)
+        // Qt still advertises v4 as of 6.12.
         framedSeat=wl_global_create(comp.display(),&wl_seat_interface,5,this,bindSeat);
         if(framedSeat)wl_display_set_global_filter(comp.display(),seatFilter,this);
-#endif
+        // Emitted while dispatching the request inputRequest() just checked.
+        connect(seat,&QWaylandSeat::cursorSurfaceRequest,this,[this](QWaylandSurface* s,int x,int y){
+            if(!cursorAllowed)return;
+            cursorAllowed=false;
+            cursorHotspot={x,y};
+            if(s==cursorView.surface())return;
+            cursorPng.clear();
+            cursorView.setSurface(s);
+        });
         inputLogger=wl_display_add_protocol_logger(comp.display(),inputRequest,this);
         if(auto* drag=seat->drag())connect(drag,&QWaylandDrag::dragStarted,this,[this,drag]{
             dragOrigin=drag->origin();
@@ -508,6 +559,7 @@ struct Portal : QObject {
         output->addMode(mode,true);output->setCurrentMode(mode);
         output->setScaleFactor(1);
         comp.setDefaultOutput(output);
+        cursorView.setOutput(output);
         connect(shell,&QWaylandXdgShell::toplevelCreated,this,[this](Top* t,QWaylandXdgSurface* x){
             const int id=next++;
             auto& w=windows[id];
@@ -582,7 +634,7 @@ struct Portal : QObject {
         pointer.setup(comp.display(),[this](unsigned id,QPointF pt){
             auto i=windows.find(id);if(i==windows.end() || !i->second.view)return;
             pointerPosition=pt;pointerMove(i->second.view,pt,pt);
-        });
+        },[this]{pointerFrame(frameTarget());});
         fifo=eventPipe(input);
         watchInput();
         unlinkat(bridge,"cursor.json",0);
@@ -655,6 +707,7 @@ struct Portal : QObject {
         if(frameClock>=0)close(frameClock);
         tick.stop();
         hiddenPointer.clear();
+        imagePointer.clear();
         unlinkat(bridge,"cursor.json",0);
         if(inputLogger)wl_protocol_logger_destroy(inputLogger);
         cancelDrag();
@@ -1006,6 +1059,13 @@ struct Portal : QObject {
         for(auto it=range.first;it!=range.second;++it){
             auto* r=it.value()->handle;
             const int v=wl_resource_get_version(r);
+            // SDL treats the first XI2 scroll valuator after focus changes as
+            // a baseline. Satellite frames each v4 event separately, so a
+            // zero-distance sample establishes it without an extra detent.
+            if(w.satellite && v<WL_POINTER_FRAME_SINCE_VERSION){
+                if(x120)wl_pointer_send_axis(r,now,WL_POINTER_AXIS_HORIZONTAL_SCROLL,0);
+                if(y120)wl_pointer_send_axis(r,now,WL_POINTER_AXIS_VERTICAL_SCROLL,0);
+            }
             if(v>=WL_POINTER_AXIS_SOURCE_SINCE_VERSION)
                 wl_pointer_send_axis_source(r,WL_POINTER_AXIS_SOURCE_WHEEL);
             auto axis=[&](uint32_t id,int amount){
