@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise the controller/launcher boundary with synthetic displays and files."""
 import os
+import plistlib
 from pathlib import Path
 import runpy
 import sys
@@ -65,6 +66,24 @@ class Launcher(unittest.TestCase):
     def test_wayland_recovery_never_probes_stale_x11(self):
         result = self.choose(dict(LOGIN, TUX_RECOVER_WAYLAND="1", DISPLAY=":dead"), [])
         self.assertEqual((result["size"], result["hz"], result["dual"]), ("1920x1080", 60, None))
+
+    def test_bluetooth_defaults_preserve_existing_preferences(self):
+        root = self.api["DEFAULT_ROOT"]
+        folder = root / "Library/Preferences"
+        folder.mkdir(parents=True)
+        path = folder / "com.apple.Bluetooth.plist"
+        defaults = self.api["bluetooth_defaults"]
+        defaults(root)
+        self.assertEqual(plistlib.loads(path.read_bytes()),
+                         dict(BluetoothAutoSeekKeyboard=False, BluetoothAutoSeekPointingDevice=False))
+        path.write_bytes(b"paired devices")
+        defaults(root)
+        self.assertEqual(path.read_bytes(), b"paired devices")
+        path.unlink()
+        folder.rmdir()
+        folder.symlink_to(self.root)
+        defaults(root)
+        self.assertFalse(path.exists())
 
     def test_normal_app_does_not_inherit_dual(self):
         self.api["launch_monitor"] = Mock(return_value="HDMI-A-2")

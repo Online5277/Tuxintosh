@@ -176,7 +176,7 @@ A click on Terminal in the Dock starts Terminal. It becomes the front applicatio
 
 Command-Shift-N makes a new folder, and the typed name becomes its name on disk. Return on a selected item renames it. The right mouse button opens the context menu, and the wheel scrolls a window.
 A click on an icon inside a Finder window selects it, and a double click opens it. A double click on the disk icon of the desktop opens its window.
-`Bluetooth Setup Assistant` started some time after the login in the boots before the nano range and the decoder surface were fixed. It did not start in three boots after both fixes. Which of the two fixes stopped it is not known.
+The guest may open Bluetooth Setup Assistant about 30 seconds after login to find a keyboard or pointing device. Linux supplies both. When `/Library/Preferences/com.apple.Bluetooth.plist` is absent, the launcher sets `BluetoothAutoSeekKeyboard` and `BluetoothAutoSeekPointingDevice` to false before boot. It preserves existing preferences and leaves manual setup available. Look for `Successfully spawned BluetoothSetupAssistant` in the guest launchd log to check for a recurrence.
 The Dock tiles move when an application starts, so take a picture before you aim a click at the Dock.
 
 A new Finder window shows the home folder. `fwprep intel -session` sets `NewWindowTarget` to `PfHm` in the Finder preferences of the user if the user chose no target. The default of the Finder is "Recents", which shows "Loading" without end, because the Spotlight services do not exist (`com.apple.metadata.mds`, `com.apple.spotlight.IndexAgent`). The place "Recents" in the sidebar still does that, and so does a search in a Finder window (Command-F). The search field and its scope bar work, but no result arrives.

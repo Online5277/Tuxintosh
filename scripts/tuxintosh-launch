@@ -6,6 +6,7 @@ import ctypes as c
 import re
 import fcntl
 import os
+import plistlib
 from pathlib import Path
 import secrets
 import shutil
@@ -530,6 +531,25 @@ def mac_heap_defaults(selected):
             for arg in ("--kernel-arg=--system-env", "--kernel-arg=" + value)]
 
 
+def bluetooth_defaults(root):
+    # Linux supplies both devices. Never replace pairing data or user preferences.
+    folder = root / "Library/Preferences"
+    path = folder / "com.apple.Bluetooth.plist"
+    try:
+        if not folder.is_dir() or folder.resolve() != folder or os.path.lexists(path):
+            return
+        with tempfile.NamedTemporaryFile(dir=folder) as tmp:
+            plistlib.dump(dict(BluetoothAutoSeekKeyboard=False, BluetoothAutoSeekPointingDevice=False),
+                          tmp, fmt=plistlib.FMT_BINARY)
+            tmp.flush()
+            os.fchmod(tmp.fileno(), 0o644)
+            os.link(tmp.name, path)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        note(f"Bluetooth defaults skipped ({exc}).")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -572,6 +592,7 @@ def main():
     if already_running(HERE.parents[1], DEFAULT_ROOT):
         note("Close the existing Tuxintosh session before changing graphics mode.")
         return 1
+    bluetooth_defaults(DEFAULT_ROOT)
     # The same lock covers setup and both session profiles. Leave custom names alone.
     helper = HERE / "bin/fwprep"
     prefs = DEFAULT_ROOT / "Library/Preferences/SystemConfiguration/preferences.plist"
