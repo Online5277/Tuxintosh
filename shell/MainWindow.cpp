@@ -157,7 +157,9 @@ MainWindow::MainWindow(const Options& options) : options_(options) {
       if (kernelLog_.isOpen()) kernelLog_.write(tail + '\n');
       log(QString::fromLocal8Bit(tail).trimmed());
     }
-    if (status == QProcess::CrashExit) {
+    if (status == QProcess::CrashExit && requestedSignal_ && code == requestedSignal_) {
+      log(tr("shell: kernel stopped by host"));
+    } else if (status == QProcess::CrashExit) {
       // On Unix QProcess returns the terminating signal number for CrashExit.
       kernelFailure(tr("terminated by signal %1 (%2)").arg(code).arg(QString::fromLocal8Bit(strsignal(code))),
                     128 + code);
@@ -269,6 +271,7 @@ void MainWindow::kernelFailure(const QString& reason, int exitCode) {
 void MainWindow::startKernel() {
   if (closing_) return;
   if (process_.state() != QProcess::NotRunning) return;
+  requestedSignal_ = 0;
   if (!QFileInfo(options_.kernel).isExecutable()) {
     kernelFailure(tr("no executable at %1. Build the project, or give --kernel PATH.").arg(options_.kernel), 127);
     return;
@@ -573,6 +576,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
   QTimer::singleShot(asked ? 20000 : 0, this, [this] {
     if (process_.state() == QProcess::NotRunning) return;
     qWarning() << "Tuxintosh waiting for guest launchd to exit, requesting termination of PID 1";
+    requestedSignal_ = SIGTERM;
     process_.terminate();
     QTimer::singleShot(30000, this, &MainWindow::checkShutdown);
   });
@@ -600,9 +604,9 @@ void MainWindow::stopKernel() {
   if (process_.state() == QProcess::NotRunning) return;
   // The group is the kernel's own (see the constructor): its pid is the group's id.
   const pid_t group = static_cast<pid_t>(process_.processId());
-  if (group > 1) ::kill(-group, SIGTERM);
+  if (group > 1 && ::kill(-group, SIGTERM) == 0) requestedSignal_ = SIGTERM;
   if (!process_.waitForFinished(2000)) {
-    if (group > 1) ::kill(-group, SIGKILL);
+    if (group > 1 && ::kill(-group, SIGKILL) == 0) requestedSignal_ = SIGKILL;
     process_.waitForFinished(2000);
   }
   killGuests();
