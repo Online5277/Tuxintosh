@@ -22,6 +22,8 @@ install -m755 build/kernel/ikernel build/runtime/kernel/ikernel
 install -m755 build/kernel/ikernel build/metal/kernel/ikernel
 install -m755 build/host/fwprep build/runtime/bin/fwprep
 install -m755 build/guest-session/tuxintosh-session build/runtime/bin/tuxintosh-session
+install -m755 build/guest-session/tuxintosh-session build/runtime/kernel/loginwindow-single
+install -m755 build/guest-session/tuxintosh-session build/metal/kernel/loginwindow-single
 install -m755 build/audio/tuxintosh-audio build/metal/bin/tuxintosh-audio
 install -m755 graphics/linux-host/bin/gpu-host build/metal/bin/gpu-host
 install -m755 graphics/bin/reims-vgpu-compile build/metal/bin/reims-vgpu-compile

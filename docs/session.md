@@ -24,7 +24,7 @@ When ready, save work, sign out, choose **Tuxintosh** at the greeter and sign in
 
 ## Keeping the login helper with a build
 
-If two builds share an existing guest, each can load its own Finder and menu bar helper without changing the guest installation. After building, copy the single-display helper next to both kernels in that checkout.
+If two builds share an existing guest, each can load its own Finder and menu bar helper without changing the guest installation. The full build copies the single-display helper next to both kernels. After rebuilding only the helper, refresh both copies.
 
 ```sh
 install -m755 build/guest-session/tuxintosh-session build/metal/kernel/loginwindow-single
