@@ -23,6 +23,24 @@ struct Broker:GPU{
     using Clock=std::chrono::steady_clock;
     static constexpr auto idleGrace=std::chrono::milliseconds(150);
     static constexpr auto supersededGrace=std::chrono::milliseconds(36);
+    static constexpr auto activeGrace=std::chrono::milliseconds(48);
+    static constexpr auto fastPeriod=std::chrono::milliseconds(24);
+    // Track only the most recent publisher. Interleaved windows or a change
+    // of image layout simply retain the longer idle deadline.
+    struct Cadence {
+        int peer=-1;
+        Frame last{};
+        Clock::time_point stamp{};
+        unsigned intervals=0;
+        bool active(const Frame& f,int producer,Clock::time_point now){
+            bool continuous=peer==producer && f.session==last.session && f.id==last.id &&
+                f.seq>last.seq && f.w==last.w && f.h==last.h && f.format==last.format &&
+                f.mod==last.mod && f.stride==last.stride && now>stamp && now-stamp<=fastPeriod;
+            intervals=continuous?std::min(2u,intervals+1):0;
+            last=f;peer=producer;stamp=now;
+            return intervals==2;
+        }
+    } cadence;
     static constexpr auto retryDelay=std::chrono::milliseconds(10);
     // The compositor keeps its Wayland buffer alive during a lease. A ready
     // (RDY2) packet does not release the client buffer. A subsequent REL1
@@ -187,6 +205,10 @@ struct Broker:GPU{
                 prev.retire=prev.expiry-idleGrace+supersededGrace;
         }
         leases.push_back({f,std::move(fd),producer,-1,now+idleGrace});
+        // A busy swapchain may have no fourth image to publish when its
+        // consumer stalls. Preserve the newest unclaimed frame on the GPU
+        // and return its source sooner. expire() never touches a held frame.
+        if(cadence.active(f,producer,now))leases.back().retire=now+activeGrace;
     }
     void retireSkipped(std::list<Lease>::iterator claimed){
         // SurfaceHost keeps at most one upload pending per view. A RAW2
@@ -201,6 +223,7 @@ struct Broker:GPU{
         }
     }
     void disconnect(int peer){
+        if(cadence.peer==peer)cadence={};
         for(auto it=leases.begin();it!=leases.end();){
             if(it->producer==peer){it=leases.erase(it);continue;}
             if(it->consumer==peer){it=finishLease(it);continue;}
@@ -223,6 +246,17 @@ struct Broker:GPU{
             // A late RAW2 or GET2 must still find the exact snapshot. Claimed
             // images stay leased until the downstream fence completes.
             if(!it->releasePending){
+                if(it->retire==it->expiry-idleGrace+activeGrace && now<it->expiry){
+                    // This early copy is optional. Keep the original descriptor
+                    // eligible for direct import if resources are scarce.
+                    FD copy(fcntl(it->source.fd,F_DUPFD_CLOEXEC,0));
+                    it->retire=it->expiry;
+                    if(copy.fd<0){++it;continue;}
+                    try{push(it->frame,std::move(copy));}
+                    catch(const std::exception&){++it;continue;}
+                    it=finishLease(it,now);
+                    continue;
+                }
                 try{push(it->frame,std::move(it->source));}
                 catch(const std::exception& e){fprintf(stderr,"lease snapshot: %s\n",e.what());}
             }
@@ -270,6 +304,8 @@ struct Broker:GPU{
             FD fd;Frame f{};if(!receive(sock,&f,sizeof f,&fd,true))return false;
             if(fd.fd<0){
                 check(!memcmp(f.tag,"DEL2",4) && f.session && f.id && !f.seq,"bad retire");
+                if(cadence.peer==sock && cadence.last.session==f.session && cadence.last.id==f.id)
+                    cadence={};
                 prune(f.session,f.id,0);
                 for(auto it=leases.begin();it!=leases.end();){
                     if(!it->releasePending && it->consumer<0 && it->producer==sock &&

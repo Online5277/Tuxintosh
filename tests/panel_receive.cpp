@@ -65,6 +65,28 @@ int main(int argc, char** argv) {
     ++frames;
   });
   link.start(server.serverPort());
+  const bool shared=qEnvironmentVariableIntValue("TUX_PANEL_SHARED")==1;
+  const bool paired=shared && qEnvironmentVariableIntValue("TUX_PANEL_PAIR")==1;
+  QImage held[2];
+  int borrowed=0;
+  QObject::connect(&link,&PanelLink::snapshot,[&](const QImage& image,QRect area,quint32 seq,bool head){
+    assert(paired && image.sizeInBytes()==pixels.size());
+    assert(image.format()==QImage::Format_RGB32);
+    if(seq<20){
+      assert(seq==11+unsigned(head) && head==(frames==1));
+      assert(area==image.rect() && !memcmp(image.constBits(),pixels.constData(),pixels.size()));
+      held[head]=image;
+      ++frames;
+    }else{
+      assert(seq==20+unsigned(head) && head==bool(borrowed));
+      assert(area==QRect(1,1,w-2,h-2));
+      assert(!memcmp(image.constBits()+4*(w+1),"abcd",4));
+      assert(!memcmp(held[head].constBits(),pixels.constData(),pixels.size()));
+      ++borrowed;
+    }
+  });
+  panel_ipc::Sender sender;
+  bool first=true;
   auto connectPanel = [&] {
     while (!server.hasPendingConnections()) step();
     auto* peer = server.nextPendingConnection();
@@ -73,7 +95,23 @@ int main(int argc, char** argv) {
     assert(peer->write(hello) == hello.size());
     while (peer->bytesAvailable() < 40) step();
     assert(peer->read(20) == words({kPanelBgrx, 1, kPanelBgrx2, 0, 0}));
+    if(shared){
+      while(peer->bytesAvailable()<40)step();
+      const auto offer=peer->read(20);
+      assert(offer.first(8)==words({kPanelBgrx,paired ? panel_ipc::pairOffer : panel_ipc::offer}));
+      if(first){
+        quint32 key[3];
+        qFromLittleEndian<quint32>(offer.constData()+8,3,key);
+        sender.connectOnce(peer->socketDescriptor(),key,true,paired);
+        assert(sender.offered);
+      }
+    }
     assert(peer->read(20) == words({kPanelBgrx, 0, kPanelRelative, 0, 0}));
+    if(shared && first){
+      while(peer->bytesAvailable()<20)step();
+      assert(peer->read(20)==words({kPanelBgrx,panel_ipc::ready,0,0,0}));
+      sender.accept();first=false;
+    }
     return peer;
   };
   auto* peer = connectPanel();
@@ -85,6 +123,51 @@ int main(int argc, char** argv) {
 
   // Both control and payload boundaries can fall anywhere. No partial
   // image may be published, including when a second head follows it.
+  const bool direct = !qEnvironmentVariableIntValue("TUX_PANEL_BUFFERED");
+  if(shared){
+    assert(sender.buffer(0) && sender.buffer(1));
+    memcpy(sender.buffer(0),pixels.data(),pixels.size());
+    memcpy(sender.buffer(1),pixels.data(),pixels.size());
+    sender.hold(0,11);sender.hold(1,12);
+    const auto full=words({panel_ipc::primary,w,h,11,0,0,w,h});
+    send(full.first(25));
+    assert(!frames);
+    send(full.last(7)+words({panel_ipc::secondary,w,h,12,0,0,w,h}));
+    if (paired) {
+      while(frames<2)step();
+      assert(peer->bytesAvailable()==0);
+      for (unsigned head:{0u,1u}) {
+        auto* p=sender.buffer(2+head);
+        assert(p && !sender.buffer(head));
+        memcpy(p,pixels.constData(),pixels.size());
+        memcpy(p+4*(w+1),"abcd",4);
+        sender.hold(2+head,20+head);
+        send(words({head?panel_ipc::secondaryAlt:panel_ipc::primaryAlt,w,h,20+head,1,1,w-2,h-2}));
+        while(peer->bytesAvailable()<20)step();
+        assert(peer->read(20)==words({kPanelBgrx,panel_ipc::consumed,2+head,20+head,0}));
+        sender.release(2+head,20+head);
+      }
+      assert(borrowed==2 && !sender.buffer(0) && !sender.buffer(1));
+      // First write must detach before the sender may reuse the page.
+      held[1].bits()[0]^=1;
+      assert(held[1].constBits()[0]!=static_cast<unsigned char>(pixels[0]));
+      assert(!memcmp(sender.pixels+panel_ipc::capacity,pixels.constData(),pixels.size()));
+      while(peer->bytesAvailable()<20)step();
+      assert(peer->read(20)==words({kPanelBgrx,panel_ipc::consumed,1,12,0}));
+      sender.release(1,12);
+    } else {
+    while(frames<2 || peer->bytesAvailable()<40)step();
+    for(unsigned head : {0u,1u}){
+      assert(!sender.buffer(head));
+      assert(peer->read(20)==words({kPanelBgrx,panel_ipc::consumed,head,11+head,0}));
+      sender.release(head,11+head);
+    }
+    }
+    memcpy(sender.buffer(1)+pixels.size()-4,"abcd",4);
+    send(words({panel_ipc::secondary,w,h,13,w-1,h-1,1,1}));
+    while(frames<3)step();
+    assert(directBytes==0);
+  } else {
   send(left.first(7));
   send(left.sliced(7, 24));
   send(left.last(1));
@@ -94,20 +177,28 @@ int main(int argc, char** argv) {
   send(pixels.last(1) + right + pixels + patch);
   while (frames < 3) step();
   assert(frames == 3);
-  const bool direct = !qEnvironmentVariableIntValue("TUX_PANEL_BUFFERED");
   assert((directBytes > 0) == direct);
+  }
 
   // Closing a partial frame must reset the cap, canvas and pending read.
   send(left + pixels.first(32000));
   peer->disconnectFromHost();
   peer = connectPanel();
+  if (paired) {
+    // The old head survives disconnect. No stale ACK may reach the new peer.
+    assert(!memcmp(held[0].constBits(),pixels.constData(),pixels.size()));
+    held[0]={};
+    step();step();
+    assert(peer->bytesAvailable()==0);
+  }
   const size_t beforeReconnectFrame = directBytes;
   send(left + pixels);
   while (frames < 4) step();
   assert(frames == 4);
   assert((directBytes > beforeReconnectFrame) == direct);
   // An invalid rectangle after a valid full frame is never consumed.
-  send(words({kPanelBgrx, w, h, 14, w-1, h-1, 2, 1}));
+  if(shared)send(words({panel_ipc::primary,w,h,14,0,0,w,h}));
+  else send(words({kPanelBgrx, w, h, 14, w-1, h-1, 2, 1}));
   while (link.connected()) step();
   link.stop();
   assert(frames == 4);

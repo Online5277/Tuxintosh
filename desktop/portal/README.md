@@ -91,6 +91,14 @@ The Linux volume now checks a directory's parent components once per listing. Ea
 
 The panel starts with a fresh timing socket address. The NVIDIA swap settings apply only when the GPU host starts successfully. This keeps the software fallback on its normal display clock. To exercise these startup paths without launching a desktop, run `python3 -IB desktop/tests/test_panel_egl.py` from the repository root.
 
+### Graphics 17
+
+The bridge recognizes an active window after three successive images from the same producer and surface, each at most 24 ms apart, with the same format, size, stride and modifier. When a consumer stalls, the last unclaimed frame is eligible for a GPU snapshot after 48 ms. This returns a buffer to a producer that may otherwise have to wait for the full 150 ms idle deadline. The actual wait also depends on scheduling and GPU completion.
+
+The broker retains the original buffer if it cannot create the early snapshot. A late request still receives the exact frame. The 36 ms deadline for an older unclaimed frame stays in effect. Claimed images stay with the consumer until completion. A pause, a new window, a sequence reset, a layout change or a disconnect resets the faster policy.
+
+The [Linux catalog](../index/README.md#keeping-the-desktop-responsive) reduces background work during sustained contention. See [display transport](../../docs/desktop-debugging.md#checking-the-display-transport) for the read-only paired slots and comparison settings.
+
 ### Graphics 14
 
 The 72 Hz NVIDIA panel under XWayland now tries EGL when immediate presentation is enabled. A separate instance of the Qt host checks for an NVIDIA desktop OpenGL 3.3 context through EGL on an offscreen surface. It exits before starting a Mac. A failed check or two-second timeout leaves Qt's normal selection in place. The preference applies to the host panel only. Linux apps retain their own renderers and the Mac compositor still owns their windows. Set `TUX_PANEL_EGL=0` to skip this check. An explicit `QT_XCB_GL_INTEGRATION` always wins.
@@ -99,7 +107,7 @@ The Linux indexer also watches CPU stalls within its own desktop scope when avai
 
 ### Graphics 13
 
-A superseded buffer that no consumer has claimed becomes eligible for a GPU snapshot after 36 ms. The newest unclaimed image still has 150 ms. Claimed buffers wait for the consumer's fence. If the release socket is full, the broker retries the acknowledgement without copying again.
+A superseded buffer that no consumer has claimed becomes eligible for a GPU snapshot after 36 ms. The newest unclaimed image has 150 ms outside the active case described above. Claimed buffers wait for the consumer's fence. If the release socket is full, the broker retries the acknowledgement without copying again.
 
 On NVIDIA the bridge can reuse up to four completed imports per Vulkan device for 250 ms each. Each buffer must be at most 12 MiB. The driver needs the same device, queue family, surface, session, layout and Linux open file description. If the kernel cannot confirm the identity, the bridge imports the buffer again. Set `TUX_REUSE_IMPORT=0` to disable reuse.
 

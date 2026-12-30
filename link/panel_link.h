@@ -4,6 +4,9 @@
 // The protocol is iDroid's and is documented in iDroid's kernel/hostlink.h. Tuxintosh adds
 // 'IDPR' for the mouse and 'IDBX' for optional updates in the Intel framebuffer's pixel format.
 //
+// The optional Linux shared-snapshot extension, including negotiation and
+// acknowledgement, is documented in panel_shared.h.
+//
 // A TCP socket on the loopback interface (default port 27042). All values little-endian.
 // Server (ikernel) to client, 16-byte headers:
 //   'IDFB' width height sequence, then width * height * 4 bytes of RGBA

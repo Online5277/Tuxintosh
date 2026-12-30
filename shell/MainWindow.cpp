@@ -190,6 +190,10 @@ MainWindow::MainWindow(const Options& options) : options_(options) {
     }
     updateState();
   };
+  connect(link_, &PanelLink::snapshot, this, [this, received](const QImage& image, QRect area, quint32, bool secondary) {
+    (secondary ? rightView_ : view_)->setFrame(image, area);
+    if (!secondary) received();
+  });
   connect(link_, &PanelLink::frame, this, [this, received](const QImage& image, quint32, bool secondary) {
     (secondary ? rightView_ : view_)->setFrame(image);
     if (!secondary) received();

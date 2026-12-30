@@ -64,6 +64,16 @@ The session program `guest/session/session.c` does these steps, in this order:
 8. It starts the Dock, the Finder and the wallpaper agent with a kickstart.
 9. It puts the Finder in front with `SLPSSetFrontProcess`. It finds the Finder as the owner of the window with the desktop icons (level -2147483603). Without this step, `WindowServer` has no front application at the login and gives the place to the first agent that asks (`TextInputMenuAgent`). The Finder then has no menu bar, its windows stay inactive, and the keys do not reach it. The session report prints the front application.
 
+## Checking the display transport
+
+On the accelerated NVIDIA XWayland path at 72 Hz the panel can exchange completed BGRX pictures through a sealed, read-only view of a Linux memory file. Successful negotiation logs `Tuxintosh shared display transport ready`. Each monitor has two slots of up to 1920 × 1080 × 4 bytes each. The kernel still controls the desktop refresh clock.
+
+While a large picture is on screen the Qt image retains its page. The kernel captures the next picture into a free page and computes damage against the previous snapshot. Each release names a slot and sequence on that connection. A later socket cannot inherit a release from an old image. Small patches detach a read-only image on the first write. Both slots busy, an oversized picture, setup failure or an older server all select the original socket payload. CPU access and captures still use the same picture.
+
+For a comparison, set `TUX_PANEL_PAIR=0` for one launcher invocation to use the previous single slot, or `TUX_PANEL_SHARED=0` to use sockets only. Compare application throughput and desktop swap intervals separately. Neither switch changes resolution, application rendering or refresh rate. Run `tests/panel_receive.sh` for the isolated transport checks, including a retained image through disconnect.
+
+Run `tests/panel_receive.sh` to exercise Qt with buffered, direct and shared updates in isolation. From the repository root, build `tests/panel_shared.cpp` and `tests/panel_damage.cpp` separately with `c++ -std=c++20 -O2` and run each result with assertions enabled. These use synthetic pixels and require no guest.
+
 ## What the kernel needed
 
 These kernel behaviors came from the desktop work:

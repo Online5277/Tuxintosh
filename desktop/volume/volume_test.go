@@ -475,3 +475,49 @@ func TestLinkResolutionAndFolderRestore(t *testing.T) {
 		t.Fatal("relative link after restore lost")
 	}
 }
+
+func TestSiblingChecks(t *testing.T) {
+	f := createFixture(t)
+	// Same folded parent as an earlier lookup must still respect case-sensitive
+	// exclusions, case-sensitive home ownership and leaf-specific policy.
+	for _, check := range []struct {
+		p    string
+		want bool
+	}{
+		{docs + "/note.txt", true},
+		{docs + "/.env", false},
+		{docs + "/excluded", false},
+		{docs + "/Excluded/report", true},
+		{docs + "/excluded/report", false},
+		{docs + "/public", true},
+		{docs + "/public/auth/readme", false},
+		{docs + "/public/authorship", true},
+		{docs + "/public/../auth", false},
+		{"/home/DEMO/Documents/public", false},
+		{"/etc/hosts", true},
+		{"/etc/SUDOERS", false},
+		{"/usr/share/Kit/title", true},
+		{"/usr/share/kit/.SSH/id", false},
+		{"/usr/share/kit/title", true},
+	} {
+		if f.allowed(check.p) != check.want {
+			t.Errorf("unexpected policy for %q", check.p)
+		}
+	}
+
+	// Warming sibling checks must never cache file identity, permissions,
+	// link count, or the absence of a link at the destination.
+	assertLookup := func(want bool) {
+		t.Helper()
+		_, e := f.dir.Lookup(ctx, "note.txt", &fuse.EntryOut{})
+		if (e == 0) != want {
+			t.Fatalf("visibility after host change, want %v, got %v", want, e)
+		}
+	}
+	assertLookup(true)
+	other := f.source + docs + "/second"
+	must(t, os.Link(f.source+docs+"/note.txt", other))
+	assertLookup(false)
+	must(t, os.Remove(other))
+	assertLookup(true)
+}

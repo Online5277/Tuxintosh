@@ -40,7 +40,7 @@ class PanelEgl(unittest.TestCase):
                 self.assertEqual(window.call_args.args[0][0], launch["APP"])
                 env = window.call_args.kwargs["env"]
                 self.assertNotIn("TUX_PANEL_TIMING_SOCKET", env)
-                for key, value in (("TUX_PANEL_HOST_IMMEDIATE", "1"), ("__GL_SYNC_TO_VBLANK", "0"),
+                for key, value in (("TUX_PANEL_SHARED", "1"), ("TUX_PANEL_PAIR", "1"), ("TUX_PANEL_HOST_IMMEDIATE", "1"), ("__GL_SYNC_TO_VBLANK", "0"),
                                    ("QT_XCB_GL_INTEGRATION", "xcb_egl")):
                     self.assertEqual(env.get(key), value if mode == "accelerated" else None)
 

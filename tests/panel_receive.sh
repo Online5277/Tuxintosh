@@ -9,9 +9,13 @@ trap 'rm -rf "$out"' EXIT
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -fPIC -Ishell -Ilink tests/panel_receive.cpp \
     shell/PanelLink.cpp "$out/moc.cpp" $(pkg-config --cflags --libs Qt6Core Qt6Gui Qt6Network) \
     -Wl,--wrap=recv -o "$out/test"
-for buffered in 1 0; do
+for mode in 010 000 001 101; do
+    pair=${mode#?}
+    paired=${mode%??}
+    buffered=${pair%?}
+    shared=${pair#?}
     bwrap --unshare-all --new-session --die-with-parent --clearenv \
         --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
         --proc /proc --dev /dev --tmpfs /tmp --ro-bind "$out/test" /test \
-        --setenv TUX_PANEL_BUFFERED "$buffered" -- /test
+        --setenv TUX_PANEL_PAIR "$paired" --setenv TUX_PANEL_SHARED "$shared" --setenv TUX_PANEL_BUFFERED "$buffered" -- /test
 done

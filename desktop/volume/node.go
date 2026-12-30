@@ -89,8 +89,8 @@ func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 	if err != nil {
 		return nil, fs.ToErrno(err)
 	}
-	o, err := n.v.pin(p)
-	if err != nil {
+	var o pinned
+	if err := n.v.pinInto(p, &o); err != nil {
 		return nil, fs.ToErrno(err)
 	}
 	defer o.close()
@@ -146,6 +146,10 @@ func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 		return nil, fs.ToErrno(err)
 	}
 	result := make([]fuse.DirEntry, 0, len(raw))
+	prefix := p
+	if p != "/" {
+		prefix += "/"
+	}
 	for _, entry := range raw {
 		if ctx.Err() != nil {
 			return nil, syscall.EINTR
@@ -154,17 +158,20 @@ func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 		if !validName(name) || sidecar(name) || (p == "/" && name == ".Trashes") {
 			continue
 		}
-		child := path.Join(p, name)
-		// currentAt checked all components of this exact parent once.
-		// Keep full-path exclusions, length limits and per-entry pins.
-		folded, ok := n.v.checkPath(child)
+		// currentAt validated this exact parent. A validName is a single
+		// UTF-8 component. No re-cleaning the full parent per entry.
+		child := prefix + name
+		if len(child) >= 4096 {
+			continue
+		}
+		folded, ok := n.v.checkCanonicalPath(child)
 		if !ok || blockedName(path.Base(folded)) {
 			continue
 		}
 		// Pin each dirent before disclosing it: d_type doesn't distinguish
 		// other mounts or multiply-linked files.
-		o, err := pinAt(dir.fd, name)
-		if err != nil {
+		var o pinned
+		if err := o.pinAt(dir.fd, name); err != nil {
 			continue
 		}
 		allowed := !o.restrictedLink(child, n.v.home)

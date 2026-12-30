@@ -57,16 +57,32 @@ with tempfile.TemporaryDirectory(prefix="portal-pacing-") as tmp:
         if not row[1]:
             row = sample()
         assert row[1]==1 and row[2]>0
+        # A cold start can pause the client for >100 ms, which deliberately
+        # begins a new generation. A future epoch could become valid during
+        # this check. Use a stale one and require a stable, moving source
+        # before measuring the two-second lease.
+        command(row[2]-1,36)
+        stable = 0
+        for _ in range(24):
+            current = sample()
+            assert current[-1]==0, "accepted a request for another generation"
+            assert current[1]==1 and current[2]>=row[2]
+            if current[2]==row[2] and current[5]>row[5]:
+                stable += 1
+            else:
+                stable = 0
+            row = current
+            if stable == 3:
+                break
+        assert stable == 3, "callback source never stabilized"
         epoch = row[2]
-        command(epoch+1,36)
-        for _ in range(3):
-            assert sample()[-1]==0, "accepted a request for another generation"
         command(epoch,36)
         began = time.monotonic_ns()
         before = sample()
         after = before
         while after[0]-began<1_600_000_000:
             after = sample()
+        assert before[2]==after[2]==epoch, "source stalled during lease"
         grants = after[5]-before[5]
         held = after[6]-before[6]
         assert held>=20 and abs(grants-held)<=1, (grants,held)

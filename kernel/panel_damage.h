@@ -15,34 +15,66 @@ class PanelDamage {
  public:
   uint32_t x = 0, y = 0, width = 0, height = 0;
 
-  void reset() { screen_width_ = screen_height_ = 0; }
+  void reset() {
+    screen_width_ = screen_height_ = 0;
+    external_ = nullptr;
+    shared_runs_ = 0;
+  }
+  bool isExternal() const { return external_ != nullptr; }
 
-  // The scanout is held only during capture. Skip unchanged rows, including their
-  // padding, and widen the rectangle only for differences outside the bounds so far.
-  bool capture(const Picture& p) {
+  // Only offer the head's mapping after its previous reader has acknowledged
+  // completion. It must remain readable and unchanged through the next capture
+  // (even when passing nullptr), or until reset. Never retain the scanout.
+  bool capture(const Picture& p, uint8_t* external = nullptr, size_t capacity = 0) {
     const size_t stride = size_t{p.width} * 4;
-    if (!p.pixels || !p.width || !p.height || p.rgba16f || p.bytes_per_row < stride) return false;
+    if (!p.pixels || !p.width || !p.height || p.rgba16f || stride / 4 != p.width ||
+        p.bytes_per_row < stride || p.height > SIZE_MAX / stride ||
+        (p.height > 1 && p.bytes_per_row > (SIZE_MAX - stride) / (p.height - 1))) return false;
+    const size_t bytes = stride * p.height;
+    if (capacity < bytes) external = nullptr;
+    // A normal connection begins on TCP. Retire that private backing
+    // after a stable handoff, retaining it during repeated late ACKs.
+    if (!external) shared_runs_ = 0;
+    else if (external_ && shared_runs_ < 32 && ++shared_runs_ == 32)
+      std::vector<uint8_t>().swap(image_);
     if (p.width != screen_width_ || p.height != screen_height_) {
+      if (!external) image_.resize(bytes);
+      row_.resize(stride);
+      external_ = external;
+      uint8_t* image = snapshot();
       x = y = 0;
       width = screen_width_ = p.width;
       height = screen_height_ = p.height;
-      image_.resize(stride * height);
-      row_.resize(stride);
       if (p.bytes_per_row == stride) {
-        memcpy(image_.data(), p.pixels, image_.size());
+        memcpy(image, p.pixels, bytes);
       } else {
         for (uint32_t i = 0; i < height; ++i)
-          memcpy(image_.data() + i * stride, p.pixels + i * p.bytes_per_row, stride);
+          memcpy(image + i * stride, p.pixels + i * p.bytes_per_row, stride);
       }
       return true;
     }
 
+    // Never modify an image still on display. For a slot switch compare
+    // against the old snapshot, copying the new pixels just once. Derive
+    // damage from the captured bytes, even if the guest is redrawing.
+    const bool switching = external != external_;
+    const uint8_t* previous = snapshot();
+    if (switching) {
+      if (external && external_ && p.bytes_per_row == stride && !memcmp(previous, p.pixels, bytes)) return false;
+      if (!external) image_.resize(bytes);
+      external_ = external;
+      auto* dst = snapshot();
+      if (p.bytes_per_row == stride) memcpy(dst, p.pixels, bytes);
+      else for (uint32_t i = 0; i < p.height; ++i)
+        memcpy(dst + i * stride, p.pixels + i * p.bytes_per_row, stride);
+    }
+    uint8_t* image = snapshot();
     x = p.width;
     y = p.height;
     uint32_t right = 0, bottom = 0;
     for (uint32_t i = 0; i < p.height; ++i) {
-      const uint8_t* src = p.pixels + i * p.bytes_per_row;
-      uint8_t* last = image_.data() + i * stride;
+      const uint8_t* src = switching ? image + i * stride : p.pixels + i * p.bytes_per_row;
+      const uint8_t* last = previous + i * stride;
       if (!memcmp(src, last, stride)) continue;
       // Most changed rows of a moving window fit inside the horizontal
       // range we already owe the client. If both margins still match the
@@ -53,8 +85,10 @@ class PanelDamage {
           (right < p.width && memcmp(src + end_bytes, last + end_bytes, stride - end_bytes))) {
         // The Intel scanout has no producer fence. Calculate bounds and update
         // the snapshot from the same copy, even if the guest repaints this row.
-        memcpy(row_.data(), src, stride);
-        src = row_.data();
+        if (!switching) {
+          memcpy(row_.data(), src, stride);
+          src = row_.data();
+        }
         uint32_t a = 0, b = p.width;
         while (a + 16 <= x && !memcmp(src + a * 4, last + a * 4, 64)) a += 16;
         while (a < x && !memcmp(src + a * 4, last + a * 4, 4)) ++a;
@@ -67,7 +101,8 @@ class PanelDamage {
       if (y == p.height) y = i;
       bottom = i + 1;
       // The matching prefix and suffix already have the right bytes.
-      memcpy(last + size_t{x} * 4, src + size_t{x} * 4, size_t{right - x} * 4);
+      if (!switching)
+        memcpy(image + i * stride + size_t{x} * 4, src + size_t{x} * 4, size_t{right - x} * 4);
     }
     if (!bottom) return false;
     width = right - x;
@@ -84,9 +119,9 @@ class PanelDamage {
   // small copy costs less than importing hundreds of tiny iovecs in the kernel.
   Rows rows(std::vector<uint8_t>& scratch) const {
     const size_t stride = size_t{screen_width_} * 4;
-    const uint8_t* start = image_.data() + y * stride + size_t{x} * 4;
+    const uint8_t* start = (external_ ? external_ : image_.data()) + y * stride + size_t{x} * 4;
     const size_t row = size_t{width} * 4;
-    if (row == stride || row > 1024 || height < 8) return {start, stride};
+    if (isExternal() || row == stride || row > 1024 || height < 8) return {start, stride};
     scratch.resize(row * height);
     for (uint32_t i = 0; i < height; ++i)
       memcpy(scratch.data() + i * row, start + i * stride, row);
@@ -94,6 +129,9 @@ class PanelDamage {
   }
 
  private:
+  uint8_t* snapshot() { return external_ ? external_ : image_.data(); }
+  unsigned shared_runs_ = 0;
+  uint8_t* external_ = nullptr;
   uint32_t screen_width_ = 0, screen_height_ = 0;
   std::vector<uint8_t> image_, row_;
 };

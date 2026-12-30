@@ -364,8 +364,21 @@ class ScanPressure:
     def __init__(self):
         self.prev=None
         self.next=self.busy=self.calm=0
+        self.render=self.reclaim=0
         self.slow=self.severe=False
         self.cpu=self.desktop_cpu() if os.environ.get('TUX_INDEX_CPU','1')=='1' else None
+
+        self.memory=self.cpu.with_name('memory.stat') if self.cpu is not None else None
+
+    def stolen(self):
+        if self.memory is not None:
+            try:
+                with self.memory.open('rb') as f:
+                    for line in f:
+                        if line.startswith(b'pgsteal '):return int(line.split()[1])
+            except (OSError,ValueError,IndexError):pass
+            self.memory=None
+        return None
 
     @staticmethod
     def desktop_cpu():
@@ -379,6 +392,10 @@ class ScanPressure:
                             return Path('/sys/fs/cgroup')/path/'cpu.pressure'
         except (OSError,ValueError):pass
         return None
+
+    @property
+    def rendering(self):
+        return self.render>=3 or self.reclaim>=2
 
     def cpu_wait(self):
         if self.cpu is not None:
@@ -406,19 +423,35 @@ class ScanPressure:
             except (OSError,ValueError,IndexError):
                 self.prev=None
                 self.slow=self.severe=False
-                self.busy=self.calm=0
+                self.busy=self.calm=self.render=self.reclaim=0
                 self.next=now+5
                 return 0
             cpu=self.cpu_wait()
-            prev,self.prev=self.prev,(now,mem,io,cpu)
+            stolen=self.stolen()
+            prev,self.prev=self.prev,(now,mem,io,cpu,stolen)
             if not prev or not 0<now-prev[0]<=1 or mem<prev[1] or io<prev[2]:
-                self.busy=self.calm=0
+                self.busy=self.calm=self.render=self.reclaim=0
                 self.slow=self.severe=False
                 return 0
             span=(now-prev[0])*1e6
             mem=(mem-prev[1])/span
             io=(io-prev[2])/span
             cpu=(cpu-prev[3])/span if cpu is not None and prev[3] is not None and cpu>=prev[3] else 0
+            # Guard against the scanner displacing the desktop even when
+            # CPU is plentiful. Require sustained local eviction (32 MiB/s
+            # on x86) with measured stalls. Stop on the first clear sample.
+            if (stolen is not None and prev[4] is not None and
+                    (stolen-prev[4])*1e6>=8192*span and (mem>=.003 or io>=.01)):
+                self.reclaim=min(2,self.reclaim+1)
+            else:self.reclaim=0
+            # Mixed render/encode work often oscillates around the threshold.
+            # Two high samples in three earn a shorter scan slice. One high
+            # sample alone cannot trigger it. A clear sample, missing counter
+            # or reset drops protection immediately. Moderate readings alone
+            # expire it after at most four sampling periods.
+            if cpu>=.032:self.render=min(6,self.render+2)
+            elif cpu>=.02:self.render=max(0,self.render-1)
+            else:self.render=0
             # In the mixed render / encode tests the desktop lost 4–5% of
             # wall time to CPU contention. A 72 Hz producer alone stayed
             # near 1%. Require two samples in the middle to reject spikes.
@@ -427,11 +460,12 @@ class ScanPressure:
             # windows. A mid-range reading must not latch the slower mode.
             self.calm=0 if self.busy else self.calm+(2 if mem<.01 and io<.03 and cpu<.01 else 1)
             self.severe=mem>=.10 or io>=.20 or cpu>=.04
-            if self.busy>=2 or self.severe:self.slow=True
+            if self.busy>=2 or self.severe or self.rendering:self.slow=True
             elif self.calm>=4:self.slow=self.severe=False
         # Aim for one part work to three parts rest during
         # severe stalls. Watch events still interrupt the delay immediately.
         elapsed=max(0,now-started)
+        if self.rendering:return min(.096,11*elapsed)
         if self.severe:return min(.096,3*elapsed)
         return min(.048,elapsed) if self.slow else 0
 
@@ -657,6 +691,24 @@ class Writer:
             while self.dirty and not self.stop.is_set() and time.monotonic()<end:
                 path=self.dirty.pop()
                 self.directory(path,path=='/')
+    def rest(self,deadline):
+        # A burst of unrelated filesystem events must not continually
+        # restart the background crawl. Keep serving the live edit path
+        # until this slice's original deadline, without extending it.
+        while not self.stop.is_set():
+            now=time.monotonic()
+            if now>=deadline:return
+            wake=deadline
+            if self.dirty:wake=min(wake,self.due)
+            if self.followup:wake=min(wake,min(self.followup.values()))
+            self.changed(self.watch.read(max(0,wake-now)))
+            now=time.monotonic()
+            if now>=deadline or self.stop.is_set():return
+            if ((self.dirty and now>=self.due) or
+                    (self.followup and now>=min(self.followup.values()))):
+                self.reconcile(now)
+                self.documents()
+
     def trim_feed(self):
         # During normal operation replay never needs a full snapshot. If a long
         # outage would require keeping too many tombstones, rotate the epoch in
@@ -689,7 +741,7 @@ class Writer:
                 # A pending edit keeps its normal processing budget. The
                 # next delay is still proportional to time actually worked.
                 background=not self.priority and self.pressure and self.pressure.slow
-                until=started+(.008 if background else .024)
+                until=started+(.004 if background and self.pressure.rendering else .008 if background else .024)
                 parents={}
                 try:
                     while (self.priority or self.q) and time.monotonic()<until and not self.stop.is_set():
@@ -712,7 +764,9 @@ class Writer:
                 delay=0
                 if queued and self.pressure and not self.db.in_transaction:
                     delay=self.pressure.delay(started,time.monotonic())
-                if not queued or delay:
+                if delay and self.pressure.rendering:
+                    self.rest(time.monotonic()+delay)
+                elif not queued or delay:
                     wake=time.monotonic()+(delay if queued else .25)
                     if self.dirty:wake=min(wake,self.due)
                     if self.followup:wake=min(wake,min(self.followup.values()))

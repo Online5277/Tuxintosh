@@ -5,6 +5,7 @@
 // Tuxintosh: optional BGRX updates on the desktop panel link.
 #include "../link/panel_link.h"
 #include "panel_damage.h"
+#include "../link/panel_shared.h"
 #include "panel_transport.h"
 
 #include <arpa/inet.h>
@@ -105,6 +106,7 @@ uint32_t g_sensor_us[kSensors + 1] = {};  // by Sensor: how often iOS wants its 
 struct PanelClient {
   int fd;
   std::mutex wire{};
+  panel_ipc::Sender shared{};
   std::atomic<uint32_t> right_epoch{0};
   bool gone = false;  // its connection ended (under g_lock)
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
@@ -210,7 +212,13 @@ void* touch_main(void* arg) {
 #ifdef __x86_64__
     } else if (magic == kPanelBgrx) {
       // Tuxintosh: wake this sender even if the screen has not changed since its RGBA frame.
-      if (!w[0] && w[1] == kPanelRelative && !w[2] && !w[3]) {
+      if ((w[0] == panel_ipc::offer || w[0] == panel_ipc::pairOffer) && client->bgrx) {
+        client->shared.connectOnce(fd, w + 1, client->dual, w[0] == panel_ipc::pairOffer);
+      } else if (w[0] == panel_ipc::ready && !w[1] && !w[2] && !w[3]) {
+        client->shared.accept();
+      } else if (w[0] == panel_ipc::consumed && !w[3]) {
+        client->shared.release(w[1], w[2]);
+      } else if (!w[0] && w[1] == kPanelRelative && !w[2] && !w[3]) {
         pthread_mutex_lock(&g_lock);
         client->relative_query = true;
         pthread_cond_broadcast(&g_cond);
@@ -361,6 +369,7 @@ struct PanelSender {
     return inline_only;
   }
 
+  bool alternate = false;
   enum Result { Done, Missed, Disconnected };
   Result capture() {
     auto lock = g_scanout_lock[head].load();
@@ -369,15 +378,27 @@ struct PanelSender {
     if (!lock || !unlock) return Done;
     if (!lock(&p, head)) return Missed;
     if (native && !p.rgba16f) {
-      const bool changed = damage.capture(p);
+      // Prefer the last slot for sparse damage. While Qt retains that
+      // image, use the other slot or fall back to the ordinary transfer.
+      unsigned index = head + (alternate ? 2 : 0);
+      auto* slot = client.shared.buffer(index);
+      if (!slot) slot = client.shared.buffer(index ^= 2);
+      const bool changed = damage.capture(p, slot, panel_ipc::capacity);
       unlock();
       if (!changed) return Done;
       sent_hash = 0;
-      const uint32_t update[8] = {head ? kPanelBgrx2 : kPanelBgrx, p.width, p.height, seen,
+      uint32_t update[8] = {head ? kPanelBgrx2 : kPanelBgrx, p.width, p.height, seen,
                                   damage.x, damage.y, damage.width, damage.height};
       const auto rows = damage.rows(out);
       std::lock_guard<std::mutex> write(client.wire);
       if (head && epoch != client.right_epoch) return Done;
+      if (damage.isExternal()){
+        alternate = index >= 2;
+        client.shared.hold(index, seen);
+        update[0] = alternate ? (head ? panel_ipc::secondaryAlt : panel_ipc::primaryAlt)
+                              : (head ? panel_ipc::secondary : panel_ipc::primary);
+        return write_all(client.fd, update, sizeof update) ? Done : Disconnected;
+      }
       return sendPanelFrame(client.fd, update, sizeof update, rows.pixels, size_t{damage.width} * 4,
                             rows.stride, damage.height) ? Done : Disconnected;
     }

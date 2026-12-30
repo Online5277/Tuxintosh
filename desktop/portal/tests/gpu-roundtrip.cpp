@@ -111,6 +111,24 @@ static void testDeadlines(Broker& bridge) {
     expectRelease(replies.fd, 2, 11);
     check(bridge.leases.empty(), "disconnect retry retained");
     noReply(replies.fd);
+    auto& first = offer(9, 8, 1, producer.fd, t);
+    auto& second = offer(9, 8, 2, producer.fd, t+14ms);
+    auto& third = offer(9, 8, 3, producer.fd, t+28ms);
+    check(first.retire==t+36ms && second.retire==t+50ms && third.retire==t+76ms,
+          "rapid producer did not bound newest lease");
+    first.consumer=second.consumer=third.consumer=input.fd;
+    bridge.expire(t+2s);
+    check(bridge.leases.size()==3,"retired an in-use buffer");
+    noReply(replies.fd);
+    bridge.disconnect(producer.fd);
+    auto& reset=offer(9,8,4,producer.fd,t+42ms);
+    check(reset.retire==reset.expiry,"reconnected producer inherited cadence");
+    offer(9,8,5,producer.fd,t+55ms);
+    auto& slow=offer(9,8,6,producer.fd,t+92ms);
+    check(slow.retire==slow.expiry,"idle producer inherited cadence");
+    auto& changed=offer(9,10,7,producer.fd,t+106ms);
+    check(changed.retire==changed.expiry,"other view inherited cadence");
+    bridge.disconnect(producer.fd);
     std::cerr << "PASS bounded deadlines, isolation, held frames and disconnect retry\n";
 }
 
@@ -169,7 +187,7 @@ static void testSkipped(Broker &bridge) {
 }
 // Exercise actual GPU snapshots with injected time, including a saturated
 // release queue. The caller verifies the exact bytes exported after expiry.
-static FD testSnapshot(Broker& bridge, Frame f, FD fd, Response& info) {
+static FD testSnapshot(Broker& bridge, Frame f, FD fd, Response& info, bool rapid) {
     using namespace std::chrono_literals;
     int pair[2], reader[2];
     constexpr int type = SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK;
@@ -179,6 +197,27 @@ static FD testSnapshot(Broker& bridge, Frame f, FD fd, Response& info) {
     FD input(reader[0]), output(reader[1]);
     const auto t = Broker::Clock::now();
     const auto before = bridge.count;
+    if (rapid) {
+        f.seq=100;
+        bridge.cadence.active(f,producer.fd,t-28ms);
+        ++f.seq;
+        bridge.cadence.active(f,producer.fd,t-14ms);
+        ++f.seq;
+        bridge.publish(f,std::move(fd),producer.fd,t);
+        bridge.expire(t+48ms-1ns);
+        noReply(replies.fd);
+        bridge.expire(t+48ms);
+        expectRelease(replies.fd,f.id,f.seq);
+        check(bridge.count==before+1 && bridge.leases.empty(),"late active frame lost");
+        Request req{{'R','A','W','2'},f.session,f.id,f.seq};
+        sendfd(output.fd,&req,sizeof req);
+        FD snapshot;
+        check(bridge.serve(input.fd,true) && receive(output.fd,&info,sizeof info,&snapshot) &&
+              !memcmp(info.tag,"GPU2",4) && info.seq==f.seq && bridge.ready.empty(),
+              "late active frame request failed");
+        bridge.disconnect(producer.fd);
+        return snapshot;
+    }
     FD newer(dup(fd.fd));
     sys(newer.fd >= 0, "snapshot duplicate");
     bridge.publish(f, std::move(fd), producer.fd, t);
@@ -298,19 +337,21 @@ static void testMod(GPU &source, Broker &bridge, uint64_t mod, unsigned seq) {
               1,
               0};
     bridge.validate(msg);
-    Response info{};
-    auto fd = testSnapshot(bridge, msg, source.exportfd(img, DMA), info);
-    auto size = (uint64_t(info.hi) << 32) | info.lo;
-    auto out = source.buffer(bytes, false, &fd, info.type, size);
-    source.begin();
-    source.bufbar(out->buf, 0, RD, EXTERNAL, source.family);
-    VkBufferCopy copy{0, 0, bytes};
-    vkCmdCopyBuffer(source.cmd, out->buf, readback->buf, 1, &copy);
-    source.finish();
-    VK(vkMapMemory(source.dev, readback->mem, 0, bytes, 0, &mapped));
-    bool match = !memcmp(mapped, pixels.data(), bytes);
-    vkUnmapMemory(source.dev, readback->mem);
-    check(match, "pixel mismatch");
+    for (bool rapid : {false,true}) {
+        Response info{};
+        auto fd = testSnapshot(bridge, msg, source.exportfd(img, DMA), info, rapid);
+        auto size = (uint64_t(info.hi) << 32) | info.lo;
+        auto out = source.buffer(bytes, false, &fd, info.type, size);
+        source.begin();
+        source.bufbar(out->buf, 0, RD, EXTERNAL, source.family);
+        VkBufferCopy copy{0, 0, bytes};
+        vkCmdCopyBuffer(source.cmd, out->buf, readback->buf, 1, &copy);
+        source.finish();
+        VK(vkMapMemory(source.dev, readback->mem, 0, bytes, 0, &mapped));
+        bool match = !memcmp(mapped, pixels.data(), bytes);
+        vkUnmapMemory(source.dev, readback->mem);
+        check(match, "pixel mismatch");
+    }
     std::cerr << "PASS direct and staged, modifier 0x" << std::hex << mod << std::dec << " " << bytes
               << " bytes\n";
 }

@@ -7,11 +7,25 @@
 #include <QObject>
 #include <QTcpSocket>
 #include <QTimer>
+#include "panel_shared.h"
+#include <memory>
+
+// A read-only mapping can outlive the socket, including across a reconnect.
+// A final QImage reference on a different thread only emits a Qt signal.
+class PanelMapping : public QObject {
+  Q_OBJECT
+ public:
+  panel_ipc::Receiver mapping;
+  bool paired = false;
+ signals:
+  void released(quint32 slot, quint32 sequence);
+};
 
 class PanelLink : public QObject {
   Q_OBJECT
  public:
   explicit PanelLink(QObject* parent = nullptr);
+  ~PanelLink() override;
   // Connects to ikernel's panel port, and tries again until stop().
   void start(quint16 port);
   void stop();
@@ -35,6 +49,7 @@ class PanelLink : public QObject {
   void sendRelative(float dx, float dy, quint32 buttons);
 
  signals:
+  void snapshot(const QImage& image, QRect damage, quint32 sequence, bool secondary);
   void frame(const QImage& image, quint32 sequence, bool secondary);
   // Direct connection in the GUI thread. The view copies the patch before read() resumes.
   void patch(QSize canvas, QRect area, QByteArrayView bytes, bool secondary);
@@ -45,11 +60,15 @@ class PanelLink : public QObject {
  private:
   void resetInput();
   bool beginMessage();
+  void finishMessage();
   void read();
   void send(const quint32 words[5]);
 
   bool captureWanted_ = false;
   QTcpSocket socket_;
+  std::shared_ptr<PanelMapping> shared_;
+  QTimer handoff_;
+  int attempts_ = 0;
   QTimer retry_;
   // One shared receive buffer plus one displayed image per panel.
   // A partially received picture never touches the image on display.

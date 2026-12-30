@@ -28,7 +28,7 @@ class PanelView : public QWidget, private QAbstractNativeEventFilter {
   Q_OBJECT
  public:
   explicit PanelView(PanelLink* link, bool unpaced, QWidget* parent = nullptr, PanelView* primary = nullptr);
-  void setFrame(const QImage& image);
+  void setFrame(const QImage& image, QRect area = {});
   void setPatch(QSize canvas, QRect area, QByteArrayView bytes);
   void setPower(bool on);
   void setImmersive();

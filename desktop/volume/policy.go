@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"unicode/utf8"
 
@@ -20,6 +21,9 @@ type volume struct {
 	excluded     []string
 	root, state  int
 	events       *notifier
+	// Immutable component spelling only. No path, inode, link or access
+	// decisions are reused across requests.
+	componentParent atomic.Pointer[string]
 }
 
 func within(p, base string) bool {
@@ -105,6 +109,10 @@ func (v *volume) checkPath(p string) (string, bool) {
 	if !validPath(p) {
 		return "", false
 	}
+	return v.checkCanonicalPath(p)
+}
+
+func (v *volume) checkCanonicalPath(p string) (string, bool) {
 	if p == "/" {
 		return "/", true
 	}
@@ -130,12 +138,24 @@ func (v *volume) allowed(p string) bool {
 	if !ok || folded == "/" {
 		return ok
 	}
-	for name := range strings.SplitSeq(folded[1:], "/") {
-		if blockedName(name) {
-			return false
-		}
+	// Adjacent lookups usually share their parent. Avoid re-tokenizing
+	// its components after checkPath has revalidated the complete path.
+	// Only the pure blockedName result for identical folded bytes is
+	// reusable. A different parent or a concurrent replacement is a miss.
+	last := strings.LastIndexByte(folded, '/')
+	if last == 0 {
+		return !blockedName(folded[1:])
 	}
-	return true
+	if cached := v.componentParent.Load(); cached == nil || *cached != folded[:last] {
+		for part := range strings.SplitSeq(folded[1:last], "/") {
+			if blockedName(part) {
+				return false
+			}
+		}
+		parent := strings.Clone(folded[:last])
+		v.componentParent.Store(&parent)
+	}
+	return !blockedName(folded[last+1:])
 }
 
 func (v *volume) mutable(p string) bool {
@@ -219,41 +239,58 @@ func (p *pinned) reopen(flags int) (int, error) {
 const resolveFlags = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV
 
 func pinAt(root int, name string) (*pinned, error) {
-	fd, err := unix.Openat2(root, name, &unix.OpenHow{Flags: unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC, Resolve: resolveFlags})
-	if err != nil {
+	o := &pinned{}
+	if err := o.pinAt(root, name); err != nil {
 		return nil, err
 	}
-	o := &pinned{fd: fd}
+	return o, nil
+}
+
+// Share the exact pin policy with callers that only need stack storage.
+// The receiver must be fresh. On success the caller owns the descriptor.
+func (o *pinned) pinAt(root int, name string) error {
+	fd, err := unix.Openat2(root, name, &unix.OpenHow{Flags: unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC, Resolve: resolveFlags})
+	if err != nil {
+		return err
+	}
+	o.fd = fd
 	if err = syscall.Fstat(fd, &o.st); err != nil {
 		o.close()
-		return nil, err
+		return err
 	}
 	switch o.kind() {
 	case unix.S_IFDIR, unix.S_IFREG, unix.S_IFLNK:
-		return o, nil
+		return nil
 	}
 	o.close()
-	return nil, syscall.ENOENT
+	return syscall.ENOENT
 }
 
 func (v *volume) pin(p string) (*pinned, error) {
+	o := &pinned{}
+	if err := v.pinInto(p, o); err != nil {
+		return nil, err
+	}
+	return o, nil
+}
+
+func (v *volume) pinInto(p string, o *pinned) error {
 	if !v.allowed(p) {
-		return nil, syscall.ENOENT
+		return syscall.ENOENT
 	}
 	base, name, err := v.location(p)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	o, err := pinAt(base, name)
-	if err != nil {
-		return nil, err
+	if err := o.pinAt(base, name); err != nil {
+		return err
 	}
 	// A second hard link could otherwise give a restricted file a public name.
 	if o.restrictedLink(p, v.home) {
 		o.close()
-		return nil, syscall.ENOENT
+		return syscall.ENOENT
 	}
-	return o, nil
+	return nil
 }
 
 // Follow only policy-checked, pinned links. Never let the kernel follow a

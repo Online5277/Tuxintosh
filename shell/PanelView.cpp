@@ -240,6 +240,7 @@ PanelView::PanelView(PanelLink* link, bool unpaced, QWidget* parent, PanelView* 
     if (image_.format() == QImage::Format_RGB32) {
       for (int y = 0; y < image_.height(); ++y) {
         QRgb* p = reinterpret_cast<QRgb*>(image_.scanLine(y));
+        if (!p) break;  // Detaching a borrowed image can fail under pressure.
         for (int x = 0; x < image_.width(); ++x) p[x] |= 0xff000000u;
       }
     }
@@ -359,7 +360,7 @@ void PanelView::samplePerformance() {
   intervalNs_ = 0;
 }
 
-void PanelView::setFrame(const QImage& image) {
+void PanelView::setFrame(const QImage& image, QRect area) {
   // A failed GL context can leave a native connection delivering BGRX.
   // The raster path needs opaque alpha even when the packet is a full picture.
   if (!gpu_ && image.format() == QImage::Format_RGB32) {
@@ -370,7 +371,7 @@ void PanelView::setFrame(const QImage& image) {
   if (gpu_) timing_.received();
   const bool resized = image.size() != image_.size();
   image_ = image;
-  repaintArea(image_.rect(), resized);
+  repaintArea(resized || area.isEmpty() ? image_.rect() : area, resized);
 }
 
 void PanelView::setPatch(QSize canvas, QRect area, QByteArrayView bytes) {
@@ -382,7 +383,10 @@ void PanelView::setPatch(QSize canvas, QRect area, QByteArrayView bytes) {
   if (image_.isNull()) return;
   if (gpu_) timing_.received();
   const int stride = 4 * area.width();
-  auto* dst = image_.scanLine(area.y()) + 4 * area.x();
+  // A read-only shared image detaches on the first small patch.
+  auto* line = image_.scanLine(area.y());
+  if (!line) return;
+  auto* dst = line + 4 * area.x();
   const qsizetype pitch = image_.bytesPerLine();
   if (pitch == stride) {
     memcpy(dst, bytes.data(), bytes.size());

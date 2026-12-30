@@ -31,6 +31,19 @@ class IndexPressure(unittest.TestCase):
             self.assertIsNone(Pressure().cpu)
             scope_reader.assert_not_called()
 
+    def test_local_reclaim_requires_stalls_and_two_samples(self):
+        p=Pressure()
+        p.totals=Mock(side_effect=[(0,x) for x in (0,0,3000,6000,9000,12000,15000,18000)])
+        p.memory=Mock()
+        p.memory.open.side_effect=[io.BytesIO(b'pgsteal_kswapd 0\npgsteal '+str(v).encode()+b'\n')
+            for v in (0,4000,8000,12000,0,4096,8192)]+[FileNotFoundError()]
+        for i,active in enumerate((False,False,False,True,False,False,True,False)):
+            now=i*.25
+            pause=p.delay(now-.004,now)
+            self.assertEqual(p.rendering,active)
+            if active:self.assertAlmostEqual(pause,.044)
+        self.assertIsNone(p.memory)
+
     def test_cpu_full_and_recovery(self):
         p=Pressure()
         p.totals=Mock(return_value=(0,0))
@@ -63,6 +76,47 @@ class IndexPressure(unittest.TestCase):
             self.assertEqual(p.delay(0,0),0)
             self.assertIsNone(p.cpu)
             self.assertAlmostEqual(p.delay(.23,.25),.06)
+
+    def test_sustained_cpu_contention_and_recovery(self):
+        p=Pressure()
+        p.totals=Mock(return_value=(0,0))
+        p.cpu_wait=Mock(side_effect=[0,12500,23000,32000,38000,38000,None])
+        for t,expected in ((0,0),(.25,.012),(.5,.044),(.75,.044),
+                           (1,.044),(1.25,.004),(1.5,0)):
+            self.assertAlmostEqual(p.delay(t-.004,t),expected)
+        self.assertEqual(p.render,0)
+
+    def test_oscillating_encode_pressure(self):
+        p=Pressure()
+        p.totals=Mock(return_value=(0,0))
+        counter=0
+        # A high sample by itself never triggers. Interleaved high and
+        # moderate samples do. The extra delay must still unwind promptly.
+        for i,(amount,active) in enumerate(((0,False),(9000,False),(6000,False),
+                (9000,True),(9000,True),(9000,True),(6000,True),(6000,True),
+                (6000,True),(6000,False),(0,False),(9000,False),(9000,True),(0,False))):
+            counter+=amount
+            p.cpu_wait=Mock(return_value=counter)
+            now=i*.25
+            pause=p.delay(now-.004,now)
+            self.assertEqual(p.rendering,active)
+            if active:self.assertAlmostEqual(pause,.044)
+
+    def test_busy_notifications_do_not_rearm_the_scanner(self):
+        writer=index["Writer"](Mock(home='/home/demo'),None,threading.Event(),Mock(),600)
+        writer.watch.outside=None
+        now=[0.0]
+        def wake(delay):
+            now[0]+=min(delay,.003)
+            return {'/home/demo'}
+        writer.watch.read=wake
+        writer.directory=Mock()
+        writer.documents=Mock()
+        with patch('time.monotonic',side_effect=lambda:now[0]):
+            writer.rest(.090)
+        self.assertAlmostEqual(now[0],.09)
+        self.assertGreaterEqual(writer.directory.call_count,3)
+        self.assertEqual(writer.documents.call_count,writer.directory.call_count)
 
     def test_idle_trigger_hysteresis_and_recovery(self):
         for mem, io in ((6000, 0), (0, 14000)):

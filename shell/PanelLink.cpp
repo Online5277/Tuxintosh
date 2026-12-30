@@ -3,6 +3,7 @@
 #include "PanelLink.h"
 
 #include <QtEndian>
+#include <QRandomGenerator>
 #include <cstring>
 #include <algorithm>
 #include <cerrno>
@@ -11,7 +12,30 @@
 
 #include "panel_link.h"
 
+namespace {
+struct Snapshot {
+  std::shared_ptr<PanelMapping> owner;
+  quint32 slot, sequence;
+  static void release(void* ptr) {
+    std::unique_ptr<Snapshot> lease(static_cast<Snapshot*>(ptr));
+    emit lease->owner->released(lease->slot, lease->sequence);
+  }
+};
+}
+
 PanelLink::PanelLink(QObject* parent) : QObject(parent) {
+  handoff_.setInterval(25);
+  connect(&handoff_, &QTimer::timeout, this, [this] {
+    if (connected() && shared_ && shared_->mapping.receive()) {
+      handoff_.stop();
+      const quint32 response[5] = {kPanelBgrx, panel_ipc::ready, 0, 0, 0};
+      send(response);
+      qInfo() << "Tuxintosh shared display transport ready";
+    } else if (!connected() || !shared_ || shared_->mapping.listener.value < 0 || ++attempts_ >= 40) {
+      handoff_.stop();
+      shared_.reset();
+    }
+  });
   retry_.setInterval(250);
   connect(&retry_, &QTimer::timeout, this, [this] {
     if (wanted_ && socket_.state() == QAbstractSocket::UnconnectedState)
@@ -28,8 +52,20 @@ PanelLink::PanelLink(QObject* parent) : QObject(parent) {
         peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && peer.sin_port == htons(port_);
     emit connectedChanged(true);
   });
-  connect(&socket_, &QTcpSocket::disconnected, this, [this] { emit connectedChanged(false); });
+  connect(&socket_, &QTcpSocket::disconnected, this, [this] {
+    handoff_.stop();
+    shared_.reset();
+    emit connectedChanged(false);
+  });
   connect(&socket_, &QTcpSocket::readyRead, this, &PanelLink::read);
+}
+
+PanelLink::~PanelLink() {
+  // QTcpSocket can signal disconnect during destruction, after the handoff
+  // timer and image owners would already have been destroyed.
+  socket_.disconnect(this);
+  socket_.abort();
+  shared_.reset();
 }
 
 void PanelLink::start(quint16 port) {
@@ -46,6 +82,8 @@ void PanelLink::stop() {
 }
 
 void PanelLink::resetInput() {
+  handoff_.stop();
+  shared_.reset();
   receiving_ = displayed_[0] = displayed_[1] = QImage();
   secondary_ = false;
   if (directRead_) socket_.setReadBufferSize(0);
@@ -69,9 +107,13 @@ bool PanelLink::beginMessage() {
   if (got < kPanelServerHeader) return false;
   quint32 h[4];
   qFromLittleEndian<quint32>(header, 4, h);
-  secondary_ = h[0] == kPanelBgrx2 || h[0] == kPanelFrame2;
+  const bool alternate = h[0] == panel_ipc::primaryAlt || h[0] == panel_ipc::secondaryAlt;
+  const bool shared = alternate || h[0] == panel_ipc::primary || h[0] == panel_ipc::secondary;
+  if (shared && (!shared_ || !shared_->mapping.pixels || !negotiated_ ||
+                 (alternate && !shared_->paired))) { socket_.abort(); return false; }
+  secondary_ = h[0] == panel_ipc::secondaryAlt || h[0] == panel_ipc::secondary || h[0] == kPanelBgrx2 || h[0] == kPanelFrame2;
   if (secondary_ && (!dual_ || !negotiated_)) { socket_.abort(); return false; }
-  const bool bgrx = h[0] == kPanelBgrx || h[0] == kPanelBgrx2;
+  const bool bgrx = shared || h[0] == kPanelBgrx || h[0] == kPanelBgrx2;
   const int headerSize = bgrx ? 2 * kPanelServerHeader : kPanelServerHeader;
   if (got < headerSize) return false;
   if (socket_.skip(headerSize) != headerSize) { socket_.abort(); return false; }
@@ -81,6 +123,25 @@ bool PanelLink::beginMessage() {
         const quint32 request[5] = {kPanelBgrx, 1, dual_ ? quint32(kPanelBgrx2) : 0u, 0, 0};
         send(request);
         negotiated_ = true;
+        if (directRead_ && directImages_ && qEnvironmentVariableIntValue("TUX_PANEL_SHARED") == 1) {
+          auto owner = std::shared_ptr<PanelMapping>(new PanelMapping, [](PanelMapping* p) { p->deleteLater(); });
+          owner->paired = qEnvironmentVariableIntValue("TUX_PANEL_PAIR") == 1;
+          quint32 hello[5] = {kPanelBgrx, owner->paired ? panel_ipc::pairOffer : panel_ipc::offer};
+          QRandomGenerator::system()->fillRange(hello + 2, 3);
+          attempts_ = 0;
+          if (owner->mapping.start(hello + 2, dual_, owner->paired)) {
+            shared_ = owner;
+            connect(owner.get(), &PanelMapping::released, this,
+                    [this, weak = std::weak_ptr<PanelMapping>(owner)](quint32 slot, quint32 seq) {
+              // No old release may acknowledge a new connection's frame.
+              if (!shared_ || weak.lock() != shared_) return;
+              const quint32 ack[5] = {kPanelBgrx, panel_ipc::consumed, slot, seq, 0};
+              send(ack);
+            });
+            send(hello);
+            handoff_.start();
+          }
+        }
       }
       if (!queriedRelative_ && h[3] == kPanelBgrx) {
         // Old IDBX servers ignore unknown requests. Never send those servers IDRM.
@@ -104,6 +165,12 @@ bool PanelLink::beginMessage() {
     return false;
   }
   const QSize screen(h[1], h[2]);
+  const unsigned page = unsigned(secondary_) + (alternate ? (dual_ ? 2 : 1) : 0);
+  const quint32 slot = unsigned(secondary_) + (alternate ? 2 : 0);
+  if (shared && (size_t(h[1]) * h[2] * 4 > panel_ipc::capacity ||
+                shared_->mapping.size < (page + 1) * panel_ipc::capacity)) {
+    socket_.abort(); return false;
+  }
   const QRect full(QPoint(), screen);
   area_ = {};
   if (bgrx) {
@@ -121,6 +188,21 @@ bool PanelLink::beginMessage() {
   }
   sequence_ = h[3];
   payloadRead_ = 0;
+  // A paired page contains the complete picture, even on partial updates.
+  // Borrow it during continuous motion. Small patches are cheaper to copy
+  // in place, keeping one page available and preserving damage scissoring.
+  if (shared && shared_->paired && (area_.isEmpty() ||
+      qint64(area_.width()) * area_.height() * 2 >= qint64(h[1]) * h[2])) {
+    const auto* src = shared_->mapping.pixels + page * panel_ipc::capacity;
+    auto lease = std::make_unique<Snapshot>(Snapshot{shared_, slot, sequence_});
+    const QImage image(src, screen.width(), screen.height(), screen.width() * 4,
+                       QImage::Format_RGB32, &Snapshot::release, lease.get());
+    if (image.isNull()) { socket_.abort(); return false; }
+    lease.release();  // The last QImage reference now returns the slot.
+    receiving_ = displayed_[secondary_] = {};
+    emit snapshot(image, area_.isEmpty() ? full : area_, sequence_, secondary_);
+    return true;
+  }
   if (area_.isEmpty()) {
     const auto format = bgrx ? QImage::Format_RGB32 : QImage::Format_RGBX8888;
     if (receiving_.size() != screen || receiving_.format() != format || !receiving_.isDetached())
@@ -133,6 +215,24 @@ bool PanelLink::beginMessage() {
     displayed_[secondary_] = {};
     payloadSize_ = static_cast<qsizetype>(area_.width()) * area_.height() * 4;
     patchBytes_.resize(payloadSize_);
+  }
+  if (shared) {
+    // Copy before acknowledging. The sender may reuse the snapshot as
+    // soon as it sees our ACK, including while Qt paints a previous frame.
+    const auto* src = shared_->mapping.pixels + page * panel_ipc::capacity;
+    const auto stride = size_t(screen.width()) * 4;
+    if (area_.isEmpty()) {
+      memcpy(receiving_.bits(), src, size_t(payloadSize_));
+    } else {
+      const size_t width = size_t(area_.width()) * 4;
+      src += area_.y() * stride + size_t(area_.x()) * 4;
+      for (int y = 0; y < area_.height(); ++y)
+        memcpy(patchBytes_.data() + y * width, src + y * stride, width);
+    }
+    const quint32 ack[5] = {kPanelBgrx, panel_ipc::consumed, slot, sequence_, 0};
+    send(ack);
+    finishMessage();
+    return true;
   }
   // Keep small patches on Qt's normal buffered path. For large native
   // images let Qt wake us for a small prefix, then read the rest in place.
@@ -167,13 +267,17 @@ void PanelLink::read() {
     }
     if (payloadRead_ != payloadSize_) continue;
     if (directRead_ && socket_.readBufferSize()) socket_.setReadBufferSize(0);
-    payloadRead_ = payloadSize_ = 0;
-    if (area_.isEmpty()) {
-      receiving_.swap(displayed_[secondary_]);
-      emit frame(displayed_[secondary_], sequence_, secondary_);
-    } else {
-      emit patch(canvas_[secondary_], area_, QByteArrayView(patchBytes_), secondary_);
-    }
+    finishMessage();
+  }
+}
+
+void PanelLink::finishMessage() {
+  payloadRead_ = payloadSize_ = 0;
+  if (area_.isEmpty()) {
+    receiving_.swap(displayed_[secondary_]);
+    emit frame(displayed_[secondary_], sequence_, secondary_);
+  } else {
+    emit patch(canvas_[secondary_], area_, QByteArrayView(patchBytes_), secondary_);
   }
 }
 

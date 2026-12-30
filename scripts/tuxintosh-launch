@@ -928,6 +928,8 @@ def run_desktop(args, monitor, lock, previous):
             except (OSError, ValueError) as exc:
                 note(f"Apple shortcuts and extended clipboard unavailable: {exc}")
         if paced_xcb and host is not None and not closing:
+            env.setdefault("TUX_PANEL_SHARED", "1")
+            env.setdefault("TUX_PANEL_PAIR", "1")
             env.setdefault("TUX_PANEL_HOST_IMMEDIATE", "1")
             if env["TUX_PANEL_HOST_IMMEDIATE"] == "1":
                 env.setdefault("__GL_SYNC_TO_VBLANK", "0")
