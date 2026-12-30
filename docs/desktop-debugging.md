@@ -18,6 +18,8 @@ Run Python that reads firmware files with `python3 -I`.
 Do not decrypt the protected programs `loginwindow`, `SystemUIServer` and `mds`. That is a protection bypass.
 `guest/session/` replaces `loginwindow` for this reason.
 
+A protected Intel SystemUIServer can hit SIGILL immediately after launch. Because its job uses KeepAlive after initial demand, forcing it to start at login triggers repeated crashes. The session helper now checks the Intel text segment flag before requesting that launch. This leaves the job registered for other callers. Services requiring SystemUIServer to check in may remain unavailable. Update the helper on an existing guest or use the [build-local helper](session.md#keeping-the-login-helper-with-a-build).
+
 ## Methods
 
 Use these methods to find what a guest program does:
