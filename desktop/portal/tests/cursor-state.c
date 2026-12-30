@@ -5,11 +5,12 @@
 
 int main(void){
     double carry=0;
-    assert(txScrollUnits(.08,false,&carry)==120);
-    assert(txScrollUnits(-7.5,false,&carry)==-120);
-    assert(txScrollUnits(0,false,&carry)==0);
+    assert(txScrollUnits(.08,false,false,&carry)==360);
+    assert(txScrollUnits(-7.5,false,false,&carry)==-360);
+    assert(txScrollUnits(-7.5,false,true,&carry)==-120);
+    assert(txScrollUnits(0,false,false,&carry)==0);
     int total=0;
-    for(int i=0;i<100;i++)total+=txScrollUnits(.01,true,&carry);
+    for(int i=0;i<100;i++)total+=txScrollUnits(.01,true,false,&carry);
     assert(total==12);
     TXCursorState s={0};
     for(uint32_t n=1;n<=10000;n++){

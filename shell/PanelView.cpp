@@ -2,6 +2,7 @@
 
 #include "PanelView.h"
 
+#include <QApplication>
 #include <QCursor>
 #include <QGuiApplication>
 #include <QEvent>
@@ -603,8 +604,6 @@ void PanelView::wheel(float x, float y) {
   if (!on_ || image_.isNull() || (!x && !y)) return;
   superCandidate_ = 0;
   endMissionControl(true);
-  // A mechanical notch is one HID unit. The old Digital Crown conversion
-  // multiplied it by ten before the Mac applied its own acceleration.
   link_->sendWheel(-y, -x);
 }
 
@@ -612,7 +611,10 @@ void PanelView::wheelEvent(QWheelEvent* e) {
   e->accept();
   if (capture_.active() || !pictureRect().contains(e->position())) return;
   const QPoint a = e->angleDelta(), p = e->pixelDelta();
-  if (!a.isNull()) wheel(a.x() / 120.f, a.y() / 120.f);
+  // Keep zoom gestures and the separate F6 grab path at one step per notch.
+  const bool shortcut = e->modifiers() & (Qt::ControlModifier | Qt::MetaModifier | Qt::AltModifier);
+  const float lines = shortcut ? 1.f : qBound(1, QApplication::wheelScrollLines(), 10);
+  if (!a.isNull()) wheel(a.x() * lines / 120.f, a.y() * lines / 120.f);
   else wheel(p.x() / 40.f, p.y() / 40.f);
 }
 

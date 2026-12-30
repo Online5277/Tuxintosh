@@ -125,20 +125,26 @@ class PanelInputTest : public QObject {
   void wheelWithoutPointerMotion() {
     Fixture f;
     f.view.setFrame(picture());
-    auto scroll = [&](QPoint local, QPoint pixels, QPoint angles) {
+    const int saved = QApplication::wheelScrollLines();
+    QApplication::setWheelScrollLines(3);
+    auto scroll = [&](QPoint local, QPoint pixels, QPoint angles, Qt::KeyboardModifiers mods = {}) {
       QWheelEvent event(local, f.view.mapToGlobal(local), pixels, angles, Qt::NoButton,
-                        Qt::NoModifier, Qt::NoScrollPhase, false);
+                        mods, Qt::NoScrollPhase, false);
       QApplication::sendEvent(&f.view, &event);
     };
     const QPoint center(240, 180);
     scroll(center, {}, {0, 120});
     scroll(center, {40, 40}, {-240, 30});  // Prefer angle data when both are available.
     scroll(center, {20, -40}, {});
+    scroll(center, {}, {0, 120}, Qt::ControlModifier);
+    QApplication::setWheelScrollLines(2);
+    scroll(center, {}, {0, -120});
+    QApplication::setWheelScrollLines(saved);
     scroll(center, {}, {});
     scroll({240, 15}, {}, {120, 0});  // Outside the picture.
     f.view.setPower(false);
     scroll(center, {}, {0, 120});
-    QCOMPARE(wheelTurns, QList<QPointF>({{0, -1}, {2, -.25}, {-.5, 1}}));
+    QCOMPARE(wheelTurns, QList<QPointF>({{0, -3}, {6, -.75}, {-.5, 1}, {0, -1}, {0, 2}}));
   }
 
   void activationAndCursor() {
