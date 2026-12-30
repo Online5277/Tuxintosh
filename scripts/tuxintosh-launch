@@ -443,12 +443,9 @@ def parse_panel_size(value):
         raise argparse.ArgumentTypeError("panel dimensions must be between 320 and 4095")
     return f"{w}x{h}"
 
-def fit_edid_rate(w, h, hz):
-    # Match kernel/intel_timing.h's 16-bit 10 kHz EDID pixel-clock ceiling.
-    max_hz = 655350000 // ((w + 60) * (h + 20))
-    if max_hz < 10:
-        return None
-    return min(300, max(10, min(hz, max_hz)))
+def panel_rate(hz):
+    # Larger pixel clocks use DisplayID in kernel/intel_timing.h.
+    return min(300, max(10, hz))
 
 def parse_xrandr_mode(output, monitor):
     # Extract the active mode (* marker) for the selected output, or the
@@ -484,9 +481,7 @@ def parse_xrandr_mode(output, monitor):
         w, h = int(size[1]), int(size[2])
         if not (320 <= w <= 4095 and 320 <= h <= 4095):
             continue
-        hz = fit_edid_rate(w, h, round(float(rate[1])))
-        if hz is None:
-            continue
+        hz = panel_rate(round(float(rate[1])))
         return f"{w}x{h}", hz
     return None, None
 
@@ -503,9 +498,7 @@ def resolve_display_mode(size, rate, monitor):
     if size is None or rate is None:
         detected_size, detected_rate = detect_display_mode(monitor)
     final_size = size or detected_size or "1920x1080"
-    w, h = map(int, final_size.split("x"))
-    # Explicit rates must fit the same timing descriptor as detected rates.
-    final_rate = fit_edid_rate(w, h, rate or detected_rate or 72)
+    final_rate = panel_rate(rate or detected_rate or 72)
     return final_size, final_rate
 
 def dedicated_session():

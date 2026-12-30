@@ -57,10 +57,28 @@ class Cases(unittest.TestCase):
                          ["--primary", "DP-2", "--size", "1920x1080", "--rate", "60",
                           "--secondary", "HDMI-A-1"])
         self.assertEqual(displays.arguments(screens[:1])[-1], "75")
-        for w, h, hz, expected in ((1920, 1200, 164.87, 165), (3840, 2160, 144, 77),
+        for w, h, hz, expected in ((1920, 1200, 164.87, 165), (3840, 2160, 144, 144),
+                                   (2560, 1440, 179.95, 180),
                                    (1280, 720, 360, 300)):
             s = displays.screen(monitor("eDP-1", width=w, height=h, refreshRate=hz))
             self.assertEqual(displays.arguments([s])[-3:], [f"{w}x{h}", "--rate", str(expected)])
+
+    def test_private_mouse_preferences(self):
+        settings = self.base / "kcminputrc"
+        settings.write_text('[Libinput][1][2][Test USB Mouse]\nPointerAcceleration=-0.2\n'
+                            'PointerAccelerationProfile=1\nNaturalScroll=true\n'
+                            '[Libinput][1][3][Other]\nPointerAcceleration=nan\n'
+                            '[Libinput][1][4][evil";os.exit()]\nPointerAccelerationProfile=2\n')
+        with patch.dict("os.environ", XDG_CONFIG_HOME=str(self.base)):
+            layout = displays.Layout(self.base, Mock(), {})
+            for screens in ((), displays.select_outputs(self.rows)):
+                layout.write(screens)
+                text = layout.path.read_text()
+                self.assertIn('output="", mode="highrr"', text)
+                self.assertIn('name="test-usb-mouse", sensitivity=-0.2, accel_profile="flat", natural_scroll=true', text)
+                self.assertEqual(text.count('hl.device('), 1)
+        settings.write_text("[broken")
+        self.assertEqual(displays.mouse_rules(settings), "")
 
     def test_overrides(self):
         for options in (dict(secondary="DP-2"), dict(primary="HDMI-A-1"),
@@ -68,8 +86,8 @@ class Cases(unittest.TestCase):
             selected = displays.select_outputs(self.rows, **options)
             self.assertEqual([s.name for s in selected], ["HDMI-A-1", "DP-2"])
             lua = displays.render(selected)
-            self.assertIn('output="HDMI-A-1", mode="preferred", position="0x0"', lua)
-            self.assertIn('output="DP-2", mode="preferred", position="1920x0"', lua)
+            self.assertIn('output="HDMI-A-1", mode="highrr", position="0x0"', lua)
+            self.assertIn('output="DP-2", mode="highrr", position="1920x0"', lua)
         for options in (dict(primary="DP-7"), dict(secondary="eDP-1"), dict(single=True)):
             self.assertEqual(len(displays.select_outputs(self.rows, **options)), 1)
 
