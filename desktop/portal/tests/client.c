@@ -220,6 +220,17 @@ static void pointer_lifecycle(void){
             assert(pointer && enter_serial);
             if(cmd=='s')assert(first_enter!=enter_serial);
             wl_pointer_set_cursor(pointer,cmd=='s'?first_enter:enter_serial,NULL,0,0);
+        }else if(cmd=='i' || cmd=='j'){
+            assert(pointer && enter_serial);
+            int fd=memfd_create("cursor",MFD_CLOEXEC);
+            assert(fd>=0 && !ftruncate(fd,24*16*4));
+            struct wl_shm_pool* pool=wl_shm_create_pool(shm,fd,24*16*4);close(fd);
+            struct wl_surface* image=wl_compositor_create_surface(comp);
+            wl_pointer_set_cursor(pointer,cmd=='j'?first_enter:enter_serial,image,cmd=='j'?1:5,3);
+            wl_surface_attach(image,wl_shm_pool_create_buffer(pool,0,24,16,24*4,WL_SHM_FORMAT_ARGB8888),0,0);
+            wl_surface_damage(image,0,0,24,16);
+            wl_surface_commit(image);
+            wl_shm_pool_destroy(pool);
         }else if(cmd=='r'){
             assert(pointer);
             wl_pointer_release(pointer);

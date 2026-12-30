@@ -64,17 +64,21 @@ Install CMake, Ninja, a C++20 compiler, Git, Python 3.9 or newer, Go 1.26, Clang
 git clone https://github.com/snooped-xl/Tuxintosh.git
 cd Tuxintosh
 export ANDROID_NDK=/absolute/path/to/android-ndk
+# Optional, after installing the Linux integration dependencies from desktop/README.md
+# export MACSDK=/absolute/path/to/MacOSX.sdk
 ./scripts/build-tuxintosh.sh
 ./scripts/install-desktop.py
 ```
 
-Open **Tuxintosh** from the application menu. The assistant downloads the Intel macOS installer from Apple or accepts a local `InstallAssistant.pkg`. Use the default system location. Mobile or Apple Silicon builds are outside this workflow. Keep the checkout because the launcher runs from it.
+Open **Tuxintosh** from the application menu. The assistant downloads the Intel macOS installer from Apple or accepts a local `InstallAssistant.pkg`. Use the default system location. Leave graphics and audio selected to install both before first boot. The assistant downloads the pinned graphics bundle when needed and verifies it before installation. With the optional desktop build, you can also select Linux integration. **This gives guest apps access to edit live Linux files.** Leave it unchecked to skip that access. Choosing Start now lets the launcher detect the new drivers before booting. New installations with these options selected can skip the corresponding manual installation commands below.
+
+Mobile or Apple Silicon builds are outside this workflow. Keep the checkout because the launcher runs from it.
 
 The app opens on the monitor under the pointer where possible. If it cannot read the active mode, it requests 1920×1080 at 72 Hz. Override the guest mode for a single launch with `./scripts/tuxintosh-launch --size 1920x1080 --rate 60`. These options leave physical display timings alone.
 
 The launcher prefers the boot GPU among supported render nodes, breaking ties in favor of NVIDIA. Use `./scripts/tuxintosh-launch --gpu amd` or `--gpu nvidia` to choose a driver. Use `TUXINTOSH_RENDER_NODE=/dev/dri/renderD128` to select a specific card after checking its node. The [Linux app bridge](desktop/portal/) needs read and write access to that node. On NVIDIA systems with only `/dev/nvidiactl`, Metal may still work without the bridge.
 
-### 2. Enable accelerated graphics and audio
+### 2. Add graphics and audio to an existing installation
 
 Close Tuxintosh first. Run these commands from the repository root. The extraction script retrieves the pinned upstream graphics bundle and checks its hashes before installation.
 

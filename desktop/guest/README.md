@@ -109,6 +109,8 @@ On some Intel Tahoe 26.7.3 installations, the per-user CryptoTokenKit agent (`ct
 TUX_CTK_MODE=system ./scripts/tuxintosh-launch
 ```
 
+The system option supports both the standard Intel 26.7.3 installation after Linux app sync and the reviewed Apple Account installation. The standard installation can still report that Apple events were skipped. This does not prevent the system token route.
+
 The launcher checks the agent, system daemon and launch cache against the tested definitions. On a match it temporarily disables the per-user agent so the system service handles token requests. It restores the agent after shutdown and checks for an interrupted restore at the next boot. It leaves the system daemon, keychains and browser profile alone.
 
 If `system/com.apple.ctkd` also repeatedly crashes after Identity Services starts, launchd can delay each retry by 20 minutes. We reproduced this in an offline guest when a Secure Enclave request reached unsupported hardware. For machines with this failure, try one boot with the token endpoint unavailable.

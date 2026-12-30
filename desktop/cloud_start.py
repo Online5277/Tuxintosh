@@ -22,6 +22,9 @@ _CTK_PINS = (
     "e17138babeec07a04e2360b8aa0423f5e672d809bbe3e23617fba437f9efba09",
 )
 _CTK_DAEMON = "3287aeea495e41402728e86a1a60b5e1f4f8275316d6a26fecff6c0d16f30f3a"
+# Clean Intel 26.7.3 with Linux app sync, without the optional cloud jobs.
+# Only the user-agent overlay supports this cache. Never rewrite it.
+_DESKTOP_CACHE = "b88c2e57c5817569e8263360ae9fea7587fad99ce04cfc7cb84435de84be50f9"
 _CTK_JOB = "LaunchDaemons/com.apple.ctkd.plist"
 _CTK_PATH = "/System/Library/" + _CTK_JOB
 _CTK_DAEMON_PINS = (_CTK_DAEMON, "0003b0c3dbbfad00395253308db175c0598c6faeb93fa5b426e6d16f4fac2535")
@@ -275,10 +278,11 @@ def _token_service(lib):
     try:
         daemon = lib / _CTK_JOB
         _check(daemon.resolve(strict=True) == daemon, "unexpected service path")
-        _read(daemon, _CTK_DAEMON, original=mode == "system")
-        cache = plistlib.loads(_read(lib / _CACHE, _PINS[_CACHE][0])[0])
+        definition = _read(daemon, _CTK_DAEMON, original=mode == "system")[0]
+        accepted = (_PINS[_CACHE][0], _DESKTOP_CACHE) if mode == "system" else _PINS[_CACHE][0]
+        cache = plistlib.loads(_read(lib / _CACHE, accepted)[0])
         system = cache["LaunchDaemons"][_CTK_PATH]
-        _check(not system.get("Disabled") and
+        _check(system == plistlib.loads(definition) and not system.get("Disabled") and
                system["MachServices"].get(_TOKEN_CLIENT) is True,
                "system token service unavailable")
         current = _read(path, _CTK_PINS[0])

@@ -23,7 +23,8 @@ def cursor(base, meta):
     if state['mode'] == 'confined':
         assert (state['width'], state['height']) == (meta['logical_width'], meta['logical_height']), state
         assert 0 <= state['x'] < state['width'] and 0 <= state['y'] < state['height'], state
-    return state['mode']
+    # An ordinary visible pointer, drawn with the client's own image.
+    return None if state['mode'] == 'image' else state['mode']
 
 
 def stop(proc, grace=1):

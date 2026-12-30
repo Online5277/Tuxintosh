@@ -14,6 +14,8 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-stack-protector
 # The entry point that frees the guest's high address range before the C library starts.
 # Every program that maps guest memory links it.
 add_library(start OBJECT arch/x86_64/start.c)
+# Startup runs before libc initialization, so keep loops self-contained.
+target_compile_options(start PRIVATE -ffreestanding -fno-builtin)
 target_include_directories(start PUBLIC arch/x86_64)
 set(TUXINTOSH_LINK -static -Wl,-e,tuxintosh_start)
 

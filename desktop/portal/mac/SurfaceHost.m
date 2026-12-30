@@ -232,23 +232,14 @@ static void input(unsigned key, const char *fmt, ...) {
     else queued=packet;
 }
 // The Wayland bridge uses 120 units per detent, or ten surface points.
-// Retain sub-unit remainders per view so slow scrolling does not drift or
-// disappear. AppKit already applies the user's chosen scroll direction.
-static int scrollUnits(double delta, double *carry) {
-    if(!delta)return 0;
-    double v=fmin(2400.,fmax(-2400.,delta+*carry));
-    int n=(int)lround(v);
-    *carry=v-n;
-    return n;
-}
 static void forwardScroll(unsigned key, NSEvent *e, NSPoint p, NSSize extent, double carry[2]) {
     if(!isfinite(p.x) || !isfinite(p.y) || !(extent.width>=1 && extent.width<=16384) ||
        !(extent.height>=1 && extent.height<=16384))return;
     double x=e.scrollingDeltaX,y=e.scrollingDeltaY;
     if(!x && !y && !e.hasPreciseScrollingDeltas){x=e.deltaX;y=e.deltaY;}
     if(!isfinite(x) || !isfinite(y) || (!x && !y))return;
-    double factor=e.hasPreciseScrollingDeltas ? 12. : 120.;
-    int dx=scrollUnits(x*factor,carry),dy=scrollUnits(y*factor,carry+1);
+    int dx=txScrollUnits(x,e.hasPreciseScrollingDeltas,carry);
+    int dy=txScrollUnits(y,e.hasPreciseScrollingDeltas,carry+1);
     if(!dx && !dy)return;
     // A flipped AppKit origin can round the first row to height. That
     // otherwise puts this event outside the compositor's hit rectangle.
@@ -355,6 +346,7 @@ static NSSize logicalSize(NSDictionary *d){
 }
 - (void)raiseWindow;
 @property(nonatomic) unsigned key, session;
+@property(nonatomic,strong) NSCursor *pointerShape;
 @property(nonatomic) long long sequence, pending, newest;
 @property(nonatomic) BOOL popup,clientFrame,subsurface,awaitingParent;
 @property(nonatomic,strong) NSData *lastMetadata;
@@ -365,6 +357,20 @@ static NSSize logicalSize(NSDictionary *d){
 - (void)open:(NSSize)size index:(int)index;
 - (id<MTLCommandBuffer>)submit:(NSData *)pixels size:(NSSize)size dmaSequence:(uint32_t)token;
 @end
+// The pointer image of the Linux client under the mouse, nil for the arrow.
+
+static NSCursor *cursorShape(NSDictionary *d) {
+    for(NSString *field in @[@"x",@"y",@"width",@"height"])
+        if(![d[field] isKindOfClass:NSNumber.class])return nil;
+    double x=[d[@"x"] doubleValue],y=[d[@"y"] doubleValue];
+    double w=[d[@"width"] doubleValue],h=[d[@"height"] doubleValue];
+    if(![d[@"png"] isKindOfClass:NSString.class] || !(w>=1 && w<=128 && h>=1 && h<=128))return nil;
+    NSData *png=[[NSData alloc] initWithBase64EncodedString:d[@"png"] options:0];
+    NSImage *image=png ? [[NSImage alloc] initWithData:png] : nil;
+    if(!image)return nil;
+    image.size=NSMakeSize(w,h);
+    return [[NSCursor alloc] initWithImage:image hotSpot:NSMakePoint(fmin(w-1,fmax(0,x)),fmin(h-1,fmax(0,y)))];
+}
 @implementation Surface
 // Physical left/right information is present for ordinary hardware events.
 // Synthesized events sometimes provide only the aggregate AppKit flag.
@@ -474,9 +480,10 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     [super updateTrackingAreas];
     if(tracking)[self removeTrackingArea:tracking];
     tracking=[[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingInVisibleRect|
-        NSTrackingMouseEnteredAndExited|NSTrackingActiveInActiveApp|NSTrackingMouseMoved owner:self userInfo:nil];
+        NSTrackingMouseEnteredAndExited|NSTrackingActiveInActiveApp|NSTrackingMouseMoved|NSTrackingCursorUpdate owner:self userInfo:nil];
     [self addTrackingArea:tracking];
 }
+- (void)cursorUpdate:(NSEvent *)e {(void)e;[(self.pointerShape ?: NSCursor.arrowCursor) set];}
 - (void)mouseEntered:(NSEvent *)e {[self mouseMoved:e];}
 - (void)mouseExited:(NSEvent *)e {(void)e;input(_key,"leave");}
 - (void)rightMouseDown:(NSEvent *)e {[self button:e down:1];}
@@ -875,7 +882,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     BOOL mapped, failed, linuxExited;
     NSData *lastRaise;
     TXCursorState cursor;
-    __weak Surface *cursorView;
+    __weak Surface *cursorView, *shapeView;
     NSData *lastCursor;
     double launchTime, emptySince;
 }
@@ -900,25 +907,46 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     return NSApp.active && w.keyWindow && w.visible && !w.miniaturized &&
         !view.hiddenOrHasHiddenAncestor && windows[@(view.key)]==view;
 }
+- (void)showShape:(NSCursor *)shape forView:(Surface *)view {
+    if(!shapeView && !shape)return;
+    Surface *old=shapeView;
+    old.pointerShape=nil;
+    shapeView=shape ? view : nil;
+    shapeView.pointerShape=shape;
+    // A late cursor update must not change another window or its title bar.
+    NSWindow *w=[NSApp windowWithWindowNumber:[NSWindow windowNumberAtPoint:NSEvent.mouseLocation
+                                              belowWindowWithWindowNumber:0]];
+    if(!NSApp.active || !w)return;
+    NSView *content=w.contentView;
+    NSPoint p=[content.superview convertPoint:w.mouseLocationOutsideOfEventStream fromView:nil];
+    NSView *hit=[content hitTest:p];
+    if(hit && (hit==shapeView || hit==old))
+        [(((Surface *)hit).pointerShape ?: NSCursor.arrowCursor) set];
+}
 - (void)readPointer:(BOOL)available {
-    if(!available){
+    NSData *data=available ? load([root stringByAppendingPathComponent:@"cursor.json"],131072) : nil;
+    if(!data){
+        [self showShape:nil forView:nil];
         if(lastCursor){lastCursor=nil;[self releasePointer];}
         return;
     }
-    NSData *data=load([root stringByAppendingPathComponent:@"cursor.json"],512);
-    if(!data){[self releasePointer];return;}
     if([data isEqualToData:lastCursor])return;
-    lastCursor=data;
     NSDictionary *d=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     if(![d isKindOfClass:NSDictionary.class] || ![d[@"id"] isKindOfClass:NSNumber.class] ||
        ![d[@"session"] isKindOfClass:NSNumber.class] || ![d[@"revision"] isKindOfClass:NSNumber.class]){
-        [self releasePointer];return;
+        [self showShape:nil forView:nil];[self releasePointer];lastCursor=nil;return;
     }
     Surface *view=windows[d[@"id"]];
-    if(![self ownsPointer:view] || ![d[@"session"] isEqual:@(view.session)]){
-        [self releasePointer];return;
+    if(!view || ![d[@"session"] isEqual:@(view.session)]){
+        [self showShape:nil forView:nil];[self releasePointer];lastCursor=nil;return;
     }
+    lastCursor=data;
     if(!txCursorAccept(&cursor,view.session,[d[@"revision"] unsignedIntValue],CACurrentMediaTime()))return;
+    if([d[@"mode"] isEqual:@"image"]){
+        [self releasePointer];[self showShape:cursorShape(d) forView:view];return;
+    }
+    [self showShape:nil forView:nil];
+    if(![self ownsPointer:view]){[self releasePointer];return;}
     if(cursorView!=view)cursor.positioned=false;
     cursorView=view;
     id kind=d[@"mode"];

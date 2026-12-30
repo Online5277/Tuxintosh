@@ -45,11 +45,11 @@ class TestDisplayMode(unittest.TestCase):
         self.assertEqual(launcher.parse_xrandr_mode(MULTI_XRANDR, None), ("2560x1440", 144))
         self.assertEqual(launcher.parse_xrandr_mode(MULTI_XRANDR, "HDMI-1"), (None, None))
 
-    def test_edid_clock_clamps_high_bandwidth_modes(self):
+    def test_displayid_high_bandwidth_modes(self):
         size, hz = launcher.parse_xrandr_mode(UHD_HIGH_HZ, "DP-1")
         self.assertEqual(size, "3840x2160")
-        self.assertEqual(hz, 77)
-        self.assertLessEqual((3840 + 60) * (2160 + 20) * hz, 655350000)
+        self.assertEqual(hz, 144)
+        self.assertEqual(launcher.panel_rate(360), 300)
 
     def test_fallback_when_xrandr_missing_and_cli_overrides(self):
         with patch.object(launcher.subprocess, "check_output", side_effect=FileNotFoundError):
@@ -63,7 +63,8 @@ class TestDisplayMode(unittest.TestCase):
 
     def test_explicit_refresh_still_fits_the_virtual_clock(self):
         with patch.object(launcher, "detect_display_mode", side_effect=AssertionError):
-            self.assertEqual(launcher.resolve_display_mode("3840x2160", 144, None), ("3840x2160", 77))
+            self.assertEqual(launcher.resolve_display_mode("3840x2160", 144, None), ("3840x2160", 144))
+            self.assertEqual(launcher.resolve_display_mode("2560x1440", 180, None), ("2560x1440", 180))
             self.assertEqual(launcher.resolve_display_mode("1920x1080", 72, None), ("1920x1080", 72))
 
     def test_parse_panel_size_validation(self):

@@ -1,5 +1,5 @@
 -- Only loaded by the Tuxintosh login option. Leave other sessions alone.
-hl.monitor({output="", mode="preferred", position="auto", scale=1})
+hl.monitor({output="", mode="highrr", position="auto", scale=1})
 hl.config({
     general={gaps_in=0, gaps_out=0, border_size=0},
     decoration={rounding=0, shadow={enabled=false}, blur={enabled=false}},

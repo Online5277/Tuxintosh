@@ -48,6 +48,11 @@
 // com.apple.private.SkyLight.loginwindow in its signature (scripts/sign-entitlements.py).
 
 #include "network.h"
+extern int open(const char*, int, ...);
+extern int close(int);
+extern long pread(int, void*, unsigned long, long long);
+extern int memcmp(const void*, const void*, unsigned long);
+#include "protected_image.h"
 #ifdef TUX_DUAL_LOGIN
 #include "display_layout.h"
 #endif
@@ -479,8 +484,6 @@ int main(int argc, char** argv) {
   if (argc > 2 && same(argv[1], "--clipboard")) {
     // Only the desktop launcher creates this session marker. Recovery
     // boots and builds without the optional UI retain the text bridge.
-    extern int open(const char *, int, ...);
-    extern int close(int);
     char marker[1200];
     int len = snprintf(marker, sizeof marker, "%s/Library/Caches/Apfelkern/TuxBridge/active", argv[2]);
     if (len > 0 && (unsigned)len < sizeof marker) {
@@ -574,7 +577,13 @@ int main(int argc, char** argv) {
   // A subsequent open event can then bring its search panel forward.
   kickstart(uid, "com.apple.Spotlight");
   // The Apple capture service is hidden until SystemUIServer checks in.
-  kickstart(uid, "com.apple.SystemUIServer.agent");
+  // Its job restarts after the first demand. Avoid triggering an endless
+  // crash loop on firmware whose Intel executable cannot run here.
+  int ui = open("/System/Library/CoreServices/SystemUIServer.app/Contents/MacOS/SystemUIServer", 0);
+  int protected_ui = ui >= 0 && protected_intel_text(ui);
+  if (ui >= 0) close(ui);
+  if (protected_ui) dprintf(2, "tuxintosh-session: skipping protected SystemUIServer at login\n");
+  else kickstart(uid, "com.apple.SystemUIServer.agent");
   // Tuxintosh: make the Linux application bundles visible to LaunchServices and Spotlight.
   start_linux_apps();
   // Tuxintosh: the Intel setup removes launch triggers. Bring up the two
