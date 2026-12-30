@@ -707,13 +707,13 @@ def run_desktop(args, monitor, lock, previous):
         except (OSError, RuntimeError) as exc:
             if not args.display_only:
                 note(f"{exc}. Using the original display mode.")
-    # The outer Wayland compositor owns scanout. Let a paced 72 Hz Mac
+    # The outer Wayland compositor owns scanout. Let the paced guest
     # issue its completed image without waiting on a second XWayland clock.
     # Limit this to the Qt client, never the applications or the GPU service.
     paced_xcb = (selected and selected.get("TUX_GPU_VENDOR") == "nvidia" and
                   os.environ.get("XDG_SESSION_TYPE") == "wayland" and
                   os.environ.get("WAYLAND_DISPLAY") and platform.startswith("xcb") and
-                  args.rate == 72 and not args.unpaced)
+                  not args.unpaced)
     cmd = [APP, "--scratch", SCRATCH, "--shutdown-on-close",
            "--panel", args.size, "--refresh", str(args.rate)]
     if dedicated and args.primary:
@@ -928,8 +928,9 @@ def run_desktop(args, monitor, lock, previous):
             except (OSError, ValueError) as exc:
                 note(f"Apple shortcuts and extended clipboard unavailable: {exc}")
         if paced_xcb and host is not None and not closing:
-            env.setdefault("TUX_PANEL_SHARED", "1")
-            env.setdefault("TUX_PANEL_PAIR", "1")
+            if args.rate == 72:
+                env.setdefault("TUX_PANEL_SHARED", "1")
+                env.setdefault("TUX_PANEL_PAIR", "1")
             env.setdefault("TUX_PANEL_HOST_IMMEDIATE", "1")
             if env["TUX_PANEL_HOST_IMMEDIATE"] == "1":
                 env.setdefault("__GL_SYNC_TO_VBLANK", "0")
