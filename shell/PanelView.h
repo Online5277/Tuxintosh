@@ -65,7 +65,7 @@ class PanelView : public QWidget, private QAbstractNativeEventFilter {
   void refreshHostCursor();
   void setHostCursorHidden(bool hidden);
   void pointer(QMouseEvent* event);
-  void wheel(float x, float y);
+  void wheel(float x, float y, bool shortcut);
   void key(QKeyEvent* event, bool down);
 
   friend class GpuPanel;

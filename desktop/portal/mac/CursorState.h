@@ -46,11 +46,11 @@ static inline bool txCursorMoved(TXCursorState *s, double x, double y) {
     return true;
 }
 
-// Replace AppKit acceleration with a fixed desktop step. Games and
-// shortcut gestures still get one tick, regardless of wheel speed.
-static inline int txScrollUnits(double delta, bool precise, bool single, double *carry) {
+// AppKit accelerates non-precise wheel deltas. Send one detent per
+// event and preserve the sub-unit remainder only for precise devices.
+static inline int txScrollUnits(double delta, bool precise, double *carry) {
     if(!delta || !isfinite(delta))return 0;
-    if(!precise)return (delta>0 ? 120 : -120)*(single ? 1 : 3);
+    if(!precise)return delta>0 ? 120 : -120;
     double v=fmin(2400.,fmax(-2400.,delta*12.+*carry));
     int n=(int)lround(v);
     *carry=v-n;

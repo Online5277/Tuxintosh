@@ -600,22 +600,24 @@ void PanelView::mouseMoveEvent(QMouseEvent* e) { pointer(e); }
 
 void PanelView::mouseReleaseEvent(QMouseEvent* e) { pointer(e); }
 
-void PanelView::wheel(float x, float y) {
+void PanelView::wheel(float x, float y, bool shortcut) {
   if (!on_ || image_.isNull() || (!x && !y)) return;
   superCandidate_ = 0;
   endMissionControl(true);
-  link_->sendWheel(-y, -x);
+  // The guest scrolls a fixed 10 points per unit, so two units match one 20-point line.
+  // Zoom gestures and locked games keep one unit per notch.
+  const float units = shortcut || relative_->locked() ? 1.f
+                                                      : 2.f * qBound(1, QApplication::wheelScrollLines(), 10);
+  link_->sendWheel(-y * units, -x * units);
 }
 
 void PanelView::wheelEvent(QWheelEvent* e) {
   e->accept();
   if (capture_.active() || !pictureRect().contains(e->position())) return;
   const QPoint a = e->angleDelta(), p = e->pixelDelta();
-  // Keep zoom gestures and the separate F6 grab path at one step per notch.
   const bool shortcut = e->modifiers() & (Qt::ControlModifier | Qt::MetaModifier | Qt::AltModifier);
-  const float lines = shortcut ? 1.f : qBound(1, QApplication::wheelScrollLines(), 10);
-  if (!a.isNull()) wheel(a.x() * lines / 120.f, a.y() * lines / 120.f);
-  else wheel(p.x() / 40.f, p.y() / 40.f);
+  if (!a.isNull()) wheel(a.x() / 120.f, a.y() / 120.f, shortcut);
+  else wheel(p.x() / 40.f, p.y() / 40.f, shortcut);
 }
 
 // HostCapture requests a core X11 grab. Qt's XI2 backend drops core wheel
@@ -641,7 +643,8 @@ bool PanelView::nativeEventFilter(const QByteArray& type, void* message, qintptr
     return false;
   if (kind == XCB_BUTTON_PRESS && isActiveWindow() && hasFocus()) {
     const auto n = button->detail;
-    wheel((n == 6) - (n == 7), (n == 4) - (n == 5));
+    const bool shortcut = button->state & (XCB_MOD_MASK_CONTROL | XCB_MOD_MASK_1 | XCB_MOD_MASK_4);
+    wheel((n == 6) - (n == 7), (n == 4) - (n == 5), shortcut);
   }
   return true;
 }

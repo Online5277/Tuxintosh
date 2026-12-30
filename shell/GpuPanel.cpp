@@ -118,10 +118,11 @@ void GpuPanel::changed(const QRect& area) {
     if (dirty_.rectCount() > 8) dirty_ = dirty_.boundingRect();
   }
   update();
-  // The host can service a complete image immediately without unpacing
-  // the guest. Keep ordinary damage coalesced, especially cursor motion.
-  static const bool eager = qEnvironmentVariableIntValue("TUX_PANEL_EAGER") == 1;
-  if ((view_->unpaced_ || (eager && area == view_->image_.rect())) &&
+  // Without a swap wait, paint now. The kernel already paces updates to one
+  // per refresh, and Qt's deferred update would hold back cursor motion.
+  static const bool eager = panel::swapInterval(false) == 0 &&
+                            qEnvironmentVariable("TUX_PANEL_EAGER", "1") != "0";
+  if ((view_->unpaced_ || eager) &&
       ready_ && isVisible()) {
     // Limit this to the existing top-level paint request. Never pump
     // unrelated input or process other windows' events recursively.

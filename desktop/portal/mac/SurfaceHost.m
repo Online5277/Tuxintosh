@@ -232,15 +232,14 @@ static void input(unsigned key, const char *fmt, ...) {
     else queued=packet;
 }
 // The Wayland bridge uses 120 units per detent, or ten surface points.
-static void forwardScroll(unsigned key, NSEvent *e, NSPoint p, NSSize extent, double carry[2], BOOL grabbed) {
+static void forwardScroll(unsigned key, NSEvent *e, NSPoint p, NSSize extent, double carry[2]) {
     if(!isfinite(p.x) || !isfinite(p.y) || !(extent.width>=1 && extent.width<=16384) ||
        !(extent.height>=1 && extent.height<=16384))return;
     double x=e.scrollingDeltaX,y=e.scrollingDeltaY;
     if(!x && !y && !e.hasPreciseScrollingDeltas){x=e.deltaX;y=e.deltaY;}
     if(!isfinite(x) || !isfinite(y) || (!x && !y))return;
-    BOOL single=grabbed || (e.modifierFlags & (NSEventModifierFlagControl|NSEventModifierFlagCommand|NSEventModifierFlagOption));
-    int dx=txScrollUnits(x,e.hasPreciseScrollingDeltas,single,carry);
-    int dy=txScrollUnits(y,e.hasPreciseScrollingDeltas,single,carry+1);
+    int dx=txScrollUnits(x,e.hasPreciseScrollingDeltas,carry);
+    int dy=txScrollUnits(y,e.hasPreciseScrollingDeltas,carry+1);
     if(!dx && !dy)return;
     // A flipped AppKit origin can round the first row to height. That
     // otherwise puts this event outside the compositor's hit rectangle.
@@ -349,7 +348,7 @@ static NSSize logicalSize(NSDictionary *d){
 @property(nonatomic) unsigned key, session;
 @property(nonatomic,strong) NSCursor *pointerShape;
 @property(nonatomic) long long sequence, pending, newest;
-@property(nonatomic) BOOL popup,clientFrame,subsurface,awaitingParent,grabbed;
+@property(nonatomic) BOOL popup,clientFrame,subsurface,awaitingParent;
 @property(nonatomic,strong) NSData *lastMetadata;
 @property(nonatomic) BOOL metadataPresented;
 - (void)apply:(NSDictionary *)d parent:(Surface *)owner;
@@ -512,7 +511,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
 - (void)scrollWheel:(NSEvent *)e {
     [self syncModifiers:e.modifierFlags edge:0];
     if(!(NSEvent.pressedMouseButtons&31))input(_key,"buttons-up");
-    forwardScroll(_key,e,[self point:e],extent,scrollCarry,self.grabbed);
+    forwardScroll(_key,e,[self point:e],extent,scrollCarry);
 }
 - (void)windowDidBecomeKey:(NSNotification *)n {
     (void)n;input(_key,"focus 1");
@@ -896,7 +895,6 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     if(change>0)[NSCursor unhide];
 }
 - (void)releasePointer {
-    cursorView.grabbed=NO;
     cursorView=nil;
     cursor.positioned=false;
     [self setPointerHidden:NO];
@@ -949,12 +947,8 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     }
     [self showShape:nil forView:nil];
     if(![self ownsPointer:view]){[self releasePointer];return;}
-    if(cursorView!=view){
-        cursorView.grabbed=NO;
-        cursor.positioned=false;
-        cursorView=view;
-        view.grabbed=YES;
-    }
+    if(cursorView!=view)cursor.positioned=false;
+    cursorView=view;
     id kind=d[@"mode"];
     if([kind isEqual:@"camera"] || [kind isEqual:@"hidden"]){
         [self setPointerHidden:YES];return;

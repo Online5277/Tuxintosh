@@ -144,7 +144,7 @@ class PanelInputTest : public QObject {
     scroll({240, 15}, {}, {120, 0});  // Outside the picture.
     f.view.setPower(false);
     scroll(center, {}, {0, 120});
-    QCOMPARE(wheelTurns, QList<QPointF>({{0, -3}, {6, -.75}, {-.5, 1}, {0, -1}, {0, 2}}));
+    QCOMPARE(wheelTurns, QList<QPointF>({{0, -6}, {12, -1.5}, {-3, 6}, {0, -1}, {0, 4}}));
   }
 
   void activationAndCursor() {
