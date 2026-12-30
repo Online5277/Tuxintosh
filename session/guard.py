@@ -25,6 +25,7 @@ class Startup:
             b"tuxintosh: read-only disk images", b"tuxintosh: pc model and processor")
     # Specific diagnostics outrank generic follow-up errors and optional helper failures.
     reasons = (
+        ("kernel", (b"tuxintosh kernel failure:",)),
         ("x-auth", (b"no protocol specified", b"authorization required, but no authorization protocol",
                     b"invalid mit-magic-cookie", b"invalid protocol specified", b"authorization failed",
                     b"x11 connection rejected because of wrong authentication")),
