@@ -34,6 +34,8 @@ bool use_host(const char* socket_path);
 bool present();
 // Native x86 H.264 registration requires a verified driver and live host, checked before fork.
 bool native_h264();
+// The Intel GL renderer requires a live Metal device and both guest bundles.
+bool native_opengl();
 // Tuxintosh: a live display client for Intel WindowServer, opt-in during boot.
 void enable_glass();
 bool compositor();

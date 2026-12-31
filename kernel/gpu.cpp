@@ -101,6 +101,7 @@ constexpr uint32_t kRecordMagic = 0x56444749;
 // Set before the first fork, and so the same in every process.
 bool g_present = false;
 bool g_native_h264 = false;
+bool g_native_opengl = false;
 bool g_glass = false;  // Tuxintosh: requested Intel display pipe.
 // The programs that find no accelerator (--gpu-not), set before the first fork.
 constexpr int kMaxKept = 16;
@@ -557,6 +558,7 @@ bool use_record(const char* host_path) {
 }
 
 bool use_host(const char* socket_path) {
+  g_native_opengl = false;
   g_native_h264 = false;
   g_host = socket_path;
   if (g_host.empty() || g_host.size() >= sizeof(sockaddr_un{}.sun_path)) {
@@ -582,6 +584,17 @@ bool use_host(const char* socket_path) {
     g_host.clear();
   }
   if (ok) g_gone = shm::make<GonePorts>();
+#if defined(__x86_64__) && __has_include("../graphics/reims-vgpu/guest/kext/src/RgfxGLSurfaces.hpp")
+  if (ok && identity::mac()) {
+    const std::string ext = std::string(path::root()) + "/System/Library/Extensions/";
+    auto installed = [&](const char* name) {
+      struct stat st{};
+      const std::string file = ext + name + ".bundle/Contents/MacOS/" + name;
+      return stat(file.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+    };
+    g_native_opengl = installed("AppleMetalOpenGLRenderer") && installed("reims-graphics");
+  }
+#endif
   if (ok && tuxintosh::h264::requested(std::getenv("TUX_NATIVE_H264"))) {
     const bool eligible = identity::mac() && !kept_from("VTEncoderXPCService") &&
                           !kept_from("VTDecoderXPCService");
@@ -596,6 +609,7 @@ bool use_host(const char* socket_path) {
 }
 
 bool present() { return g_present; }
+bool native_opengl() { return g_native_opengl && g_present && !g_host.empty(); }
 bool native_h264() { return g_native_h264 && g_present && !g_host.empty(); }
 // Tuxintosh: allow the display pipe only when the Vulkan host is online.
 void enable_glass() { g_glass = g_present && !g_host.empty(); }

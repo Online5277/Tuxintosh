@@ -949,70 +949,77 @@ void create_failed(const char* why, const Props& p, int32_t ret, bool fallback =
   }
 }
 
+int32_t create(const Props& props, uint32_t& created, std::vector<uint8_t>* result) {
+  created = 0;
+  // Apple's lossless formats, whose name starts with '&' (the compressed ones): a caller that
+  // cannot get one retries with a linear surface, and an allocation that succeeded would leave
+  // its tiles blank, since nothing here compresses or decompresses them. Any of them answers
+  // Unsupported, not only the two WebKit asks for today ('&w3r', '&b38'): '&RhA', a 16-bit
+  // float RGBA surface that SBRendererService asks for, is the same family.
+  if ((props.pixel_format >> 24) == '&') {
+    create_failed("compressed format, retried linear", props, kIOReturnUnsupported, true);
+    return kIOReturnUnsupported;
+  }
+  Props p = props;
+  if (!layout(p)) {
+    create_failed("no layout", p, kIOReturnBadArgument);
+    return kIOReturnBadArgument;
+  }
+  uint32_t id = 0;
+  // In the surface RAM where the GPU's host has one with room; a file of its own otherwise.
+  uint64_t ram_size = 0, ram_at = 0;
+  const uint64_t ram_len = kStatePage + p.alloc_size;
+  bool in_ram = gpu::surface_ram(nullptr, &ram_size);  // Tuxintosh: size only
+  if (in_ram) {
+    retry_clear();
+    // At most two short probes per allocation, outside the table lock.
+    retry_retirement();
+    retry_retirement();
+  }
+  {
+    shm::Hold h(g->lock);
+    in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
+    for (auto& s : g->s)
+      if (!s.used) {
+        id = g->next_id++;
+        g->by_id[id % kMaxSurfaces] = static_cast<uint16_t>(&s - g->s);
+        s = {true, id, 0, p, in_ram, false, false, false, ram_at, ram_len, 0, 0, 0, nullptr, 0, 0};
+        if (!reserve_client(s)) {
+          s.used = false;
+          return kIOReturnNoMemory;
+        }
+        break;
+      }
+  }
+  if (!id) {
+    create_failed("surface table full", p, kIOReturnNoMemory);
+    return kIOReturnNoMemory;
+  }
+  Local l;
+  if (!attach(id, p.alloc_size, true, &l, in_ram, ram_at)) {
+    release_client(id, false);
+    create_failed("cannot map its memory", p, kIOReturnNoMemory);
+    return kIOReturnNoMemory;
+  }
+  uint64_t rid = 0x100001000ull + id;
+  memcpy(reinterpret_cast<void*>(l.addr + kStRegistryId), &rid, 8);
+  *reinterpret_cast<uint8_t*>(l.addr + kStDisplayable) = 1;
+  word(l, kStSeed)->store(1);
+  created = id;
+  if (result) reply(p, id, l, *result);
+  ILOG(kMissing, "IOSurface create id %u %llux%llu fmt %#x planes %u size %#llx at %#llx", id,
+       (unsigned long long)p.width, (unsigned long long)p.height, p.pixel_format, p.plane_count,
+       (unsigned long long)p.alloc_size, (unsigned long long)l.addr);
+  return 0;
+}
+
 int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
                const Props* props, std::vector<uint64_t>& out, std::vector<uint8_t>& struct_out) {
   switch (selector) {
     case 0: {  // create(parent id; serialized properties) -> lock result
       if (!props) return kIOReturnBadArgument;
-      // Apple's lossless formats, whose name starts with '&' (the compressed ones): a caller that
-      // cannot get one retries with a linear surface, and an allocation that succeeded would leave
-      // its tiles blank, since nothing here compresses or decompresses them. Any of them answers
-      // Unsupported, not only the two WebKit asks for today ('&w3r', '&b38'): '&RhA', a 16-bit
-      // float RGBA surface that SBRendererService asks for, is the same family.
-      if ((props->pixel_format >> 24) == '&') {
-        create_failed("compressed format, retried linear", *props, kIOReturnUnsupported, true);
-        return kIOReturnUnsupported;
-      }
-      Props p = *props;
-      if (!layout(p)) {
-        create_failed("no layout", p, kIOReturnBadArgument);
-        return kIOReturnBadArgument;
-      }
-      uint32_t id = 0;
-      // In the surface RAM where the GPU's host has one with room; a file of its own otherwise.
-      uint64_t ram_size = 0, ram_at = 0;
-      const uint64_t ram_len = kStatePage + p.alloc_size;
-      bool in_ram = gpu::surface_ram(nullptr, &ram_size);  // Tuxintosh: size only
-      if (in_ram) {
-        retry_clear();
-        // At most two short probes per allocation, outside the table lock.
-        retry_retirement();
-        retry_retirement();
-      }
-      {
-        shm::Hold h(g->lock);
-        in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
-        for (auto& s : g->s)
-          if (!s.used) {
-            id = g->next_id++;
-            g->by_id[id % kMaxSurfaces] = static_cast<uint16_t>(&s - g->s);
-            s = {true, id, 0, p, in_ram, false, false, false, ram_at, ram_len, 0, 0, 0, nullptr, 0, 0};
-            if (!reserve_client(s)) {
-              s.used = false;
-              return kIOReturnNoMemory;
-            }
-            break;
-          }
-      }
-      if (!id) {
-        create_failed("surface table full", p, kIOReturnNoMemory);
-        return kIOReturnNoMemory;
-      }
-      Local l;
-      if (!attach(id, p.alloc_size, true, &l, in_ram, ram_at)) {
-        release_client(id, false);
-        create_failed("cannot map its memory", p, kIOReturnNoMemory);
-        return kIOReturnNoMemory;
-      }
-      uint64_t rid = 0x100001000ull + id;
-      memcpy(reinterpret_cast<void*>(l.addr + kStRegistryId), &rid, 8);
-      *reinterpret_cast<uint8_t*>(l.addr + kStDisplayable) = 1;
-      word(l, kStSeed)->store(1);
-      reply(p, id, l, struct_out);
-      ILOG(kMissing, "IOSurface create id %u %llux%llu fmt %#x planes %u size %#llx at %#llx", id,
-           (unsigned long long)p.width, (unsigned long long)p.height, p.pixel_format, p.plane_count,
-           (unsigned long long)p.alloc_size, (unsigned long long)l.addr);
-      return 0;
+      uint32_t id;
+      return create(*props, id, &struct_out);
     }
     case 4:  // lookup(id) -> lock result
       if (in.empty()) return kIOReturnBadArgument;

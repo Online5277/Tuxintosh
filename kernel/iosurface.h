@@ -53,6 +53,10 @@ constexpr int32_t kValuesRetry = -1;
 int32_t read_values(uint32_t id, uint32_t* generation, std::vector<uint8_t>& bytes);
 int32_t write_values(uint32_t id, uint32_t* generation, const std::vector<uint8_t>& bytes);
 
+// Create one client reference, released by trap 5 or task teardown. Only
+// IOSurface.framework needs the serialized reply.
+int32_t create(const Props& props, uint32_t& id, std::vector<uint8_t>* result = nullptr);
+
 // A user-client method (io_connect_method on IOSurfaceRoot). props is set for selector 0.
 // Returns an IOReturn; struct_out is resized to the bytes produced.
 int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,

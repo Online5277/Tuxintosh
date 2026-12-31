@@ -32,6 +32,7 @@
 #include "battery.h"
 #include "commpage.h"
 #include "gpu.h"
+#include "gl_drawable.h"
 #include "h264_registry.h"
 #include "hostlink.h"
 #include "iosurface.h"
@@ -565,6 +566,8 @@ void add_virtual_services() {
     ports.num = 1;
     ports.bits = 32;
     n.props.dict.emplace_back("DisplayPortCount", ports);
+    if (gpu::native_opengl())
+      n.props.dict.emplace_back("IOGLBundleName", str("AppleMetalOpenGLRenderer"));
     n.props.dict.emplace_back("CFBundleIdentifier", str("ai.aneesiqbal.ReimsGraphics"));
     if (gpu::native_h264()) tuxintosh::h264::publish(n.props, str);
   }
@@ -1649,6 +1652,7 @@ void swap_end(Swap swap) {
 void reset_after_fork() {
   g_iters.reset_after_fork();
   g_conns.reset_after_fork();
+  gl_drawable::after_fork();
   if (gpu::glass()) intel_pipe::after_fork();
   new (&g_load_lock) Lock();
   if (!g_loaded.load(std::memory_order_relaxed)) {  // another thread of the parent's was at it, perhaps
@@ -3246,6 +3250,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2816 && conn) {
         if (conforms(g_nodes[conn->node], gpu::kServiceClass)) {
           if (gpu::glass() && conn->type == 4) intel_pipe::close(rq.kobj_data);
+          else if (gl_drawable::client(conn->type)) gl_drawable::close(rq.kobj_data);
           else gpu::close(conn->type);
         }
         release_fast_path(*conn);
@@ -3277,10 +3282,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.u32(0);  // result
         return true;
       }
-      if (conforms(g_nodes[node], gpu::kServiceClass) && !(gpu::compositor() && type == 4)) {
+      const bool gl = conforms(g_nodes[node], gpu::kServiceClass) && gl_drawable::client(type);
+      if (gl && !gpu::native_opengl()) { out.ret = kIOReturnUnsupported; return true; }
+      if (!gl && conforms(g_nodes[node], gpu::kServiceClass) && !(gpu::compositor() && type == 4)) {
         if (int32_t r = gpu::open(type)) { out.ret = r; return true; }
       }
       const uint64_t opened = g_conns.add(node, type);
+      if (gl && !gl_drawable::open(opened, type)) { out.ret = kIOReturnNoMemory; return true; }
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
         if (!m || m->sensor != hostlink::kDeviceMotion) { out.ret = kIOReturnUnsupported; return true; }
@@ -3465,6 +3473,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                                      ool_addr, ool_out, ool_written, async && rq.nports ? rq.ports[0] : 0, async_refs);
         if (out.ret) return true;
         inband_out = static_cast<uint32_t>(obytes.size());
+      } else if (gl_drawable::client(cn.type) && conforms(g_nodes[cn.node], gpu::kServiceClass)) {
+        if (async || ool_out) { out.ret = kIOReturnUnsupported; return true; }
+        out.ret = gl_drawable::method(rq.kobj_data, selector, scalars, inband, oscal, obytes);
+        if (out.ret) {
+          ILOG(kMissing, "GL drawable type %u method %u -> %#x", cn.type, selector, out.ret);
+          return true;
+        }
       } else if (conforms(g_nodes[cn.node], gpu::kServiceClass)) {
         std::vector<uint8_t> so;
         int32_t r = gpu::method(cn.type, selector, scalars, inband, ool_addr && ool_out ? ool_out : inband_out,

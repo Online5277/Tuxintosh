@@ -20,6 +20,7 @@ bool g_early_readback = false;
 }
 namespace gpu {
 bool present() { return true; }
+bool native_opengl() { return false; }
 bool native_h264() { return false; }
 bool compositor() { return true; }
 bool present_surface(uint32_t, bool*, uint64_t, uint64_t) { abort(); }

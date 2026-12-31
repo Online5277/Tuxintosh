@@ -45,6 +45,7 @@ The [readiness score](docs/desktop-readiness.md) estimates how usable Tuxintosh 
 | [Spotlight](desktop/guest/) | Apple's search panel can launch Linux apps and find Mac and Linux files. A switch controls Linux file indexing. |
 | [Finder](desktop/volume/) | Browse your Linux home, copy and rename files, duplicate items and use Trash and Undo. Finder Services include opening a directory in Kitty. |
 | [Graphics](graphics/) | Metal-to-Vulkan translation and GPU compositing. The launcher prefers the fastest refresh rate at native resolution. Explicit display settings take priority. |
+| [Mac OpenGL windows](kernel/gl_drawable.h) | Apple’s OpenGL renderer uses the Metal device on supported Intel guests. Equilotl drew its interface and responded to clicks in an offline test. A separate app verified drawing and resizing. |
 | [Screen recording and sharing](desktop/guest/README.md#real-time-h264) | Apple’s screenshot toolbar saved a movie with moving video. Compatible apps share an H.264 startup fix. Remote playback depends on the app and network. |
 | [Mouse capture](shell/RelativeInput.cpp) | Automatic capture follows Linux pointer speed and lets native Mac apps lock and recenter the cursor. The input queue retries missed notifications and combines motion during bursts. |
 | [ZIP extraction](tests/intel_zip.sh) | The Mac extractor can restore file and folder timestamps without failing on unused bytes in Darwin's timestamp fields. The fix preserves existing permission checks. |
