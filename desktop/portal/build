@@ -41,6 +41,7 @@ for feature in relative-pointer pointer-constraints; do
 done
 protocol xdg-activation staging/xdg-activation/xdg-activation-v1
 protocol dmabuf-protocol stable/linux-dmabuf/linux-dmabuf-v1
+protocol presentation-time stable/presentation-time/presentation-time
 
 # The compositor's custom buffer importer uses Qt's versioned private API.
 common=(-std=c++20 -O2 -Wall -Wextra -fPIC)
@@ -58,7 +59,7 @@ done
 read -r -a qtflags <<<"$(pkg-config --cflags "${qt[@]}")"
 read -r -a qtlibs <<<"$(pkg-config --libs "${qt[@]}")"
 "$cxx" "${common[@]}" "${private[@]}" "${qtflags[@]}" -I"$obj" \
-    "$src/wayland/compositor.cpp" "$obj"/{dmabuf-protocol,relative-pointer,pointer-constraints,xdg-activation}.o \
+    "$src/wayland/compositor.cpp" "$obj"/{dmabuf-protocol,relative-pointer,pointer-constraints,xdg-activation,presentation-time}.o \
     -o "$stage/tuxintosh-wayland" "${qtlibs[@]}"
 
 read -r -a gpuflags <<<"$(pkg-config --cflags libdrm vulkan)"

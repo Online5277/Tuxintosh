@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Only focused key-window edit and menu gestures access the pasteboard. All potentially long
-// FIFO transfers run on background workers, never on AppKit's run loop.
+// Only focused key-window edit, menu and spontaneous focused selection events
+// access the pasteboard. All FIFO transfers run on background workers, never on
+// AppKit's run loop.
 #include "../ClipboardWire.h"
 #include "ClipboardImage.h"
 _Static_assert(sizeof(ClipPacket)==4096,"clipboard wire");
@@ -8,20 +9,50 @@ static BOOL terminal;
 static int clipRead=-1;
 static unsigned clipTarget;
 static double clipExpiry;
+static unsigned activeCopySurface;
+static NSInteger activeCopyRevision;
+static double activeCopyGraceUntil;
 @interface TuxClipJob : NSObject
 @property(atomic) BOOL cancelled;
 @property(nonatomic,weak) NSWindow *owner;
 @property(nonatomic) unsigned surface,token,kind;
 @property(nonatomic) int fd;
-@property(nonatomic) BOOL menu;
+@property(nonatomic) BOOL menu,paste,resigned,requested;
 @property(nonatomic) NSInteger revision;
 @property(nonatomic) unsigned menuKind;
+@property(nonatomic,strong) NSMutableData *buffer;
+@property(nonatomic) uint32_t total;
 @property(nonatomic,strong) NSData *completed;
 @end
 @implementation TuxClipJob
 @end
 static TuxClipJob *currentClip;
+static dispatch_source_t clipOutSource;
+static int clipOutFd=-1;
+static unsigned spontSurface,spontKind;
+static uint32_t spontTotal;
+static NSMutableData *spontData;
 static void applyCopy(NSData *bytes,unsigned kind);
+static void answerMenu(TuxClipJob *job);
+
+static dispatch_queue_t clipQueue(void){
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once,^{queue=dispatch_queue_create("org.tuxintosh.clipboard",DISPATCH_QUEUE_SERIAL);});
+    return queue;
+}
+
+static int clipboardPipe(const char *file,int mode){
+    char path[PATH_MAX];
+    int n=snprintf(path,sizeof path,"%s/input/%s",root.fileSystemRepresentation,file);
+    if(n<0 || n>=(int)sizeof path)return -1;
+    int fd=open(path,mode|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);
+    if(fd<0)return -1;
+    struct stat st;
+    if(fstat(fd,&st)!=0 || !S_ISFIFO(st.st_mode)){close(fd);return -1;}
+    return fd;
+}
+
 static void endCopy(void){
     TuxClipJob *job=currentClip;
     if(!job)return;
@@ -39,83 +70,172 @@ static void endCopy(void){
     if(completed.length && [NSDate timeIntervalSinceReferenceDate]<=clipExpiry &&
        job.revision==NSPasteboard.generalPasteboard.changeCount)applyCopy(completed,job.kind);
 }
-static int clipboardPipe(const char *file,int mode){
-    char path[PATH_MAX];
-    int n=snprintf(path,sizeof path,"%s/input/%s",root.fileSystemRepresentation,file);
-    if(n<0 || n>=(int)sizeof path)return -1;
-    int fd=open(path,mode|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);
-    if(fd<0)return -1;
-    struct stat st;
-    if(fstat(fd,&st)!=0 || !S_ISFIFO(st.st_mode)){close(fd);return -1;}
-    return fd;
+
+// Allow an already-in-flight explicit copy (e.g. Cmd+C followed immediately
+// by Cmd+Tab) up to 1.5 seconds to finish draining its FIFO before cancelling.
+// Always revoke paste/menu offers immediately on focus loss.
+static void resignCopy(unsigned surface){
+    double now=[NSDate timeIntervalSinceReferenceDate];
+    if(activeCopySurface==surface){
+        activeCopyRevision=NSPasteboard.generalPasteboard.changeCount;
+        activeCopyGraceUntil=now+1.5;
+    }
+    TuxClipJob *job=currentClip;
+    if(!job || (surface && job.surface!=surface))return;
+    if(job.menu || job.paste){endCopy();return;}
+    job.resigned=YES;
+    if(clipExpiry>now+1.5)clipExpiry=now+1.5;
 }
+
+static void stopClipOutReader(void){
+    if(clipOutSource){
+        dispatch_source_cancel(clipOutSource);
+        clipOutSource=nil;
+    }
+    clipOutFd=-1;
+}
+
+static void handleClipOutPacket(const ClipPacket *packet){
+    // Explicit gesture (Cmd+C / Ctrl+C / right-click menu).
+    if(packet->token!=ClipSpontaneousToken){
+        TuxClipJob *job=currentClip;
+        if(!job || job.cancelled || packet->token!=job.token || packet->surface!=job.surface)return;
+        if(!packet->length && !job.total && job.menu && job.menuKind && !job.requested){
+            job.requested=YES;
+            dispatch_async(dispatch_get_main_queue(),^{answerMenu(job);});
+            return;
+        }
+        ClipFragment f;
+        if(!clipDecode(packet,&f) || f.offset!=job.buffer.length){
+            job.buffer=[NSMutableData data];job.total=0;return;
+        }
+        if(!job.total){job.total=f.total;job.kind=f.kind;}
+        if(job.total!=f.total || job.kind!=f.kind){
+            job.buffer=[NSMutableData data];job.total=0;return;
+        }
+        [job.buffer appendBytes:f.data length:f.count];
+        if(job.buffer.length==job.total){
+            NSData *finished=[job.buffer copy];
+            @synchronized(job){if(!job.cancelled)job.completed=finished;}
+            dispatch_async(dispatch_get_main_queue(),^{
+                if(currentClip==job)endCopy();
+            });
+        }
+        return;
+    }
+    // Spontaneous focused selection (e.g. in-app Copy button / Ctrl+B).
+    ClipFragment f;
+    if(!clipDecode(packet,&f)){spontData=nil;spontTotal=0;return;}
+    if(!f.offset){
+        spontSurface=packet->surface;
+        spontKind=f.kind;
+        spontTotal=f.total;
+        spontData=[NSMutableData dataWithCapacity:MIN(f.total,262144u)];
+    }
+    if(!spontData || spontSurface!=packet->surface || spontKind!=f.kind ||
+       spontTotal!=f.total || spontData.length!=f.offset){
+        spontData=nil;spontTotal=0;return;
+    }
+    [spontData appendBytes:f.data length:f.count];
+    if(spontData.length==spontTotal){
+        NSData *finished=[spontData copy];
+        unsigned surf=spontSurface,kind=spontKind;
+        spontData=nil;spontTotal=0;
+        dispatch_async(dispatch_get_main_queue(),^{
+            double now=[NSDate timeIntervalSinceReferenceDate];
+            BOOL focused=(NSApp.active && activeCopySurface==surf && NSApp.keyWindow!=nil);
+            BOOL graced=(!focused && activeCopySurface==surf && now<=activeCopyGraceUntil &&
+                         activeCopyRevision==NSPasteboard.generalPasteboard.changeCount);
+            if(focused || graced)applyCopy(finished,kind);
+        });
+    }
+}
+
+static BOOL ensureClipOutReader(void){
+    if(clipOutSource && clipOutFd>=0){
+        struct stat cur,pathSt;
+        char path[PATH_MAX];
+        int n=snprintf(path,sizeof path,"%s/input/clip-out",root.fileSystemRepresentation);
+        if(n>0 && n<(int)sizeof path && !fstat(clipOutFd,&cur) && !lstat(path,&pathSt) &&
+           S_ISFIFO(pathSt.st_mode) && cur.st_dev==pathSt.st_dev && cur.st_ino==pathSt.st_ino)
+            return YES;
+        stopClipOutReader();
+    }
+    // Open O_RDWR on our own side so EOF never spins when no writer is open,
+    // while still acting as a live reader for compositor openat(O_WRONLY|O_NONBLOCK).
+    int fd=clipboardPipe("clip-out",O_RDWR);
+    if(fd<0)return NO;
+    clipOutFd=fd;
+    dispatch_source_t src=dispatch_source_create(DISPATCH_SOURCE_TYPE_READ,fd,0,clipQueue());
+    if(!src){close(fd);clipOutFd=-1;return NO;}
+    dispatch_source_set_cancel_handler(src,^{close(fd);});
+    dispatch_source_set_event_handler(src,^{
+        for(int i=0;i<64;++i){
+            ClipPacket packet;
+            ssize_t n=read(fd,&packet,sizeof packet);
+            if(n<0 && errno==EINTR)continue;
+            if(n!=sizeof packet)break;
+            handleClipOutPacket(&packet);
+        }
+    });
+    clipOutSource=src;
+    dispatch_resume(src);
+    return YES;
+}
+
 static void pollCopy(unsigned active){
     static double nextCheck;
     double now=[NSDate timeIntervalSinceReferenceDate];
+    if(active){
+        activeCopySurface=active;
+        ensureClipOutReader();
+    }
     if(clipRead<0)return;
-    if(active!=clipTarget || currentClip.owner!=NSApp.keyWindow || now>clipExpiry){endCopy();return;}
+    if(now>clipExpiry){endCopy();return;}
+    if(currentClip.resigned){
+        // Allow in-flight non-menu copy to complete during its brief grace window.
+        if(currentClip.menu || currentClip.paste ||
+           currentClip.revision!=NSPasteboard.generalPasteboard.changeCount)endCopy();
+        return;
+    }
+    if(active!=clipTarget || currentClip.owner!=NSApp.keyWindow){
+        resignCopy(clipTarget);
+        return;
+    }
     if(currentClip.menu && now>=nextCheck){
         nextCheck=now+0.1;
         if(currentClip.revision!=NSPasteboard.generalPasteboard.changeCount)endCopy();
     }
 }
-static dispatch_queue_t clipQueue(void){
-    static dispatch_queue_t queue;
-    static dispatch_once_t once;
-    dispatch_once(&once,^{queue=dispatch_queue_create("org.tuxintosh.clipboard",DISPATCH_QUEUE_SERIAL);});
-    return queue;
-}
+
 static TuxClipJob *newClip(unsigned surface,BOOL paste){
     endCopy();
     if(!surface || !NSApp.active || !NSApp.keyWindow)return nil;
-    int fd=paste?clipboardPipe("clip-in",O_WRONLY):clipboardPipe("clip-out",O_RDONLY);
-    if(fd<0)return nil;
+    int fd=-1;
+    if(paste){
+        fd=clipboardPipe("clip-in",O_WRONLY);
+        if(fd<0)return nil;
+    }else{
+        if(!ensureClipOutReader())return nil;
+        fd=clipOutFd;
+    }
     TuxClipJob *job=[TuxClipJob new];
     job.surface=surface;job.fd=fd;job.owner=NSApp.keyWindow;
+    job.paste=paste;
+    job.buffer=[NSMutableData data];
     job.revision=NSPasteboard.generalPasteboard.changeCount;
     job.token=1+arc4random_uniform(INT_MAX-1);
     clipRead=fd;clipTarget=surface;currentClip=job;
-    clipExpiry=[NSDate timeIntervalSinceReferenceDate]+32;
+    clipExpiry=[NSDate timeIntervalSinceReferenceDate]+(paste?32:10);
     return job;
 }
+
 static BOOL stillFocused(TuxClipJob *job){
     return job==currentClip && !job.cancelled && NSApp.active &&
            job.owner.keyWindow && job.owner==NSApp.keyWindow &&
            [NSDate timeIntervalSinceReferenceDate]<=clipExpiry;
 }
-static void answerMenu(TuxClipJob *job);
-static NSData *readCopy(TuxClipJob *job){
-    NSMutableData *data=[NSMutableData data];
-    uint32_t total=0;
-    BOOL requested=NO;
-    double start=[NSDate timeIntervalSinceReferenceDate];
-    while(!job.cancelled){
-        ClipPacket packet;ssize_t n;
-        @synchronized(job){
-            if(job.cancelled)return nil;
-            n=read(job.fd,&packet,sizeof packet);
-        }
-        if(n<0 && errno==EINTR)continue;
-        if(!n || (n<0 && errno==EAGAIN)){
-            if([NSDate timeIntervalSinceReferenceDate]-start>(total?30:(job.menu?10:8)))return nil;
-            usleep(job.menu && !total?8000:500);continue;
-        }
-        if(n!=sizeof packet)return nil;
-        if(packet.token!=job.token || packet.surface!=job.surface)continue;
-        if(!packet.length && !total && job.menu && job.menuKind && !requested){
-            requested=YES;
-            dispatch_async(dispatch_get_main_queue(),^{answerMenu(job);});
-            continue;
-        }
-        ClipFragment f;
-        if(!clipDecode(&packet,&f) || f.offset!=data.length)return nil;
-        if(!total){total=f.total;job.kind=f.kind;}
-        if(total!=f.total || job.kind!=f.kind)return nil;
-        [data appendBytes:f.data length:f.count];
-        if(data.length==total)return data;
-    }
-    return nil;
-}
+
 static void applyCopy(NSData *bytes,unsigned kind){
     NSPasteboard *board=NSPasteboard.generalPasteboard;
     if(kind==ClipPNG){
@@ -163,16 +283,6 @@ static BOOL beginCopy(unsigned surface,BOOL menu){
         job.menu=YES;job.menuKind=menuFormat();
         input(surface,"menu %u %u",job.token,job.menuKind);
     }else input(surface,"copy %u",job.token);
-    dispatch_async(clipQueue(),^{
-        @autoreleasepool{
-            NSData *bytes=readCopy(job);
-            @synchronized(job){if(!job.cancelled)job.completed=bytes;}
-            close(job.fd);
-            dispatch_async(dispatch_get_main_queue(),^{
-                if(currentClip==job)endCopy();
-            });
-        }
-    });
     return YES;
 }
 static NSData *pasteData(unsigned *kind){

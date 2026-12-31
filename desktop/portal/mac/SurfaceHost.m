@@ -148,6 +148,13 @@ static id<MTLCommandQueue> queue;
 
 // The guest driver may rely on a waiter to pump completion. Keep one waiter
 // for the shared Metal queue, in commit order, away from AppKit and input.
+static double displayRefreshRate(void) {
+    CGDisplayModeRef mode=CGDisplayCopyDisplayMode(CGMainDisplayID());
+    double hz=mode ? CGDisplayModeGetRefreshRate(mode) : 0;
+    if(mode)CGDisplayModeRelease(mode);
+    if(!isfinite(hz) || hz<30 || hz>300)hz=72;
+    return hz;
+}
 static void waitForFrame(id<MTLCommandBuffer> cmd,dispatch_block_t completed) {
     static dispatch_queue_t waits;
     static dispatch_once_t once;
@@ -530,6 +537,8 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
 }
 - (void)windowDidBecomeKey:(NSNotification *)n {
     (void)n;input(_key,"focus 1");
+    activeCopySurface=_key;
+    ensureClipOutReader();
     // A picker or Cmd-Tab can return keyboard focus to a stationary pointer.
     // The seat cleared the old pointer focus on resign. Restore the actual
     // hit view without moving the system cursor or activating another window.
@@ -544,7 +553,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     }
 }
 - (void)windowDidResignKey:(NSNotification *)n {
-    if(clipTarget==_key)endCopy();
+    resignCopy(_key);
     (void)n;memset(mods,0,sizeof mods);downEvent=nil;resizeEdges=0;input(_key,"focus 0");
 }
 - (void)publishMode:(const char *)kind value:(BOOL)value {
@@ -564,8 +573,10 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     dispatch_async(dispatch_get_main_queue(),^{[weakSelf applyActions];});
 }
 - (void)finishFull:(BOOL)full {
-    if(!_shell || (mode.busy!=TXEnter && mode.busy!=TXLeave))return;
-    if(txEndFull(&mode,full))[self publishMode:"fullscreen" value:full];
+    if(!_shell)return;
+    BOOL wasBusy=(mode.busy==TXEnter || mode.busy==TXLeave);
+    if(wasBusy ? txEndFull(&mode,full) : txSyncFull(&mode,full))
+        [self publishMode:"fullscreen" value:full];
     // A temporary exit solely to reach Dock must not reconfigure
     // a still-fullscreen Linux game to the restored window's size.
     if(full || !mode.full)[self resized];
@@ -586,7 +597,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     // instance a window that ceased to be fullscreen-capable mid-animation).
     unsigned ticket=mode.ticket;
     __weak Surface *weakSelf=self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,6*NSEC_PER_SEC),dispatch_get_main_queue(),^{
         Surface *view=weakSelf;
         if(!view.shell || view->mode.ticket!=ticket || view->mode.busy!=action)return;
         if(action==TXEnter || action==TXLeave)
@@ -846,13 +857,20 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     id<CAMetalDrawable> drawable=[metal nextDrawable];
     id<MTLTexture> target=drawable.texture;
     if(!target||target.width!=w||target.height!=h){if(!frames)fprintf(stderr,"missing or mismatched drawable\n");return nil;}
-    // An exact BGRA upload can land in the native drawable directly. Cropped
-    // and alpha-corrected surfaces still use the full texture pass.
+    // An exact BGRA upload or uncropped GPU frame can land in the drawable
+    // directly via blit when alpha does not need forcing. Cropped and
+    // alpha-corrected surfaces still use the full texture render pass.
     BOOL full=(crop.size.width<=0 || crop.size.height<=0 ||
               NSEqualRects(crop,NSMakeRect(0,0,w,h)));
-    BOOL sample=pipeline && (token || forceOpaque || !full);
+    BOOL directBlit=(token!=0 && full && (!forceOpaque || metal.opaque));
+    BOOL sample=pipeline && !directBlit && (token || forceOpaque || !full);
     if((sample||token) && (source.width!=w || source.height!=h)) {
         MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+        // On unified-memory GPUs (AMD/Intel iGPUs), single-mip Managed
+        // textures can alias CPU memory directly and bypass vkCmdCopyBufferToImage
+        // interception in libportal_layer.so. Two mip levels force a device-local
+        // image with explicit staging blit so DMA-BUF import always triggers.
+        desc.mipmapLevelCount=(token && gpu.hasUnifiedMemory) ? 2 : 1;
         desc.storageMode=MTLStorageModeManaged;desc.usage=MTLTextureUsageShaderRead;
         source=[gpu newTextureWithDescriptor:desc];
     }
@@ -868,10 +886,12 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
                    0xbfb32ca1,0x90d91277,_session,_key};
         [source replaceRegion:MTLRegionMake2D(0,0,16,1) mipmapLevel:0 withBytes:msg bytesPerRow:sizeof msg];
         if(frames<3)fprintf(stderr,"gpu texture app=%u seq=%u\n",pid,token);
-        if(!pipeline) {
-            id<MTLBlitCommandEncoder> fallback=[cmd blitCommandEncoder];
-            [fallback copyFromTexture:source toTexture:target];
-            [fallback endEncoding];
+        if(!sample) {
+            id<MTLBlitCommandEncoder> blit=[cmd blitCommandEncoder];
+            [blit copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
+                       sourceSize:MTLSizeMake(w,h,1) toTexture:target destinationSlice:0
+                 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+            [blit endEncoding];
         }
     } else {
     id<MTLBlitCommandEncoder> enc=[cmd blitCommandEncoder];
@@ -1061,10 +1081,12 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     return candidate;
 }
 - (void)scan:(NSTimer *)sender {
-    if(clipRead>=0){
-        Surface *owner=windows[@(clipTarget)];
-        pollCopy(NSApp.active && owner.shell.keyWindow?owner.key:0);
+    unsigned focusedKey=0;
+    if(NSApp.active){
+        for(Surface *v in windows.allValues)
+            if(!v.popup && !v.subsurface && v.shell.keyWindow){focusedKey=v.key;break;}
     }
+    pollCopy(focusedKey);
     // Avoid a directory walk per refresh for an idle window. The timer
     // still polls the clipboard, retries partial frames and checks for
     // missed directory changes. Never assume notifications are available.
@@ -1157,7 +1179,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
                 view.popup=[d[@"popup"] boolValue];view.clientFrame=[d[@"client_frame"] boolValue];
                 view.subsurface=[d[@"subsurface"] boolValue];
                 if(timer && windows.count==1)
-                    timer.fireDate=[NSDate dateWithTimeIntervalSinceNow:1./72];
+                    timer.fireDate=[NSDate dateWithTimeIntervalSinceNow:1./displayRefreshRate()];
                 [view open:logicalSize(d) index:(int)windows.count-1];
                 [view apply:d parent:parent];view.lastMetadata=json;
                 mapped=YES;emptySince=0;
@@ -1180,6 +1202,15 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
             });
         }
         for(NSNumber *k in gone) {
+            // Confirm the metadata file is actually absent (ENOENT) before
+            // tearing down the window. Concurrent atomic renameat() on Linux
+            // filesystems can transiently omit a live entry from readdir().
+            NSString *metaPath=[root stringByAppendingPathComponent:[NSString stringWithFormat:@"win-%@.json",k]];
+            struct stat st;
+            if(lstat(metaPath.fileSystemRepresentation,&st)==0 || errno!=ENOENT){
+                retry=YES;
+                continue;
+            }
             Surface *view=windows[k];
             if(view.subsurface)[view removeFromSuperview];
             view.shell.delegate=nil;[view.shell.parentWindow removeChildWindow:view.shell];[view.shell close];view.shell=nil;
@@ -1311,7 +1342,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     makePipeline();
     [self tick:nil];
     if(failed)return;
-    timer=[NSTimer timerWithTimeInterval:1./72 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
+    timer=[NSTimer timerWithTimeInterval:1./displayRefreshRate() target:self selector:@selector(tick:) userInfo:nil repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
 }
 - (void)applicationDidBecomeActive:(NSNotification *)note {
@@ -1322,7 +1353,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
 }
 - (void)applicationDidResignActive:(NSNotification *)note {
     [self releasePointer];
-    endCopy();
+    resignCopy(0);
     for(NSNumber *k in [[windows.allKeys sortedArrayUsingSelector:@selector(compare:)] reverseObjectEnumerator]){
         Surface *v=windows[k];
         if(v.popup)input(k.unsignedIntValue,"close");
@@ -1347,7 +1378,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
 - (void)applicationWillTerminate:(NSNotification *)note {
     txAppStopPlayback();
     [self releasePointer];
-    (void)note;endCopy();[timer invalidate];[self stopWatching];
+    (void)note;endCopy();stopClipOutReader();[timer invalidate];[self stopWatching];
     if(!linuxExited){
         for(Surface *v in windows.allValues)if(!v.subsurface)input(v.key,"close");
         postRequest("stop");
