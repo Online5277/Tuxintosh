@@ -45,6 +45,15 @@ class TestDisplayMode(unittest.TestCase):
         self.assertEqual(launcher.parse_xrandr_mode(MULTI_XRANDR, None), ("2560x1440", 144))
         self.assertEqual(launcher.parse_xrandr_mode(MULTI_XRANDR, "HDMI-1"), (None, None))
 
+    def test_fastest_rate_at_native_size_only(self):
+        modes = """DP-1 connected primary 1280x720+0+0
+   1920x1080   60.00 +  72.00
+   1280x720    120.00* 144.00
+"""
+        self.assertEqual(launcher.parse_xrandr_mode(modes, None), ("1920x1080", 72))
+        self.assertEqual(launcher.parse_xrandr_mode(modes.replace(" +", ""), None), ("1280x720", 144))
+        self.assertEqual(launcher.parse_xrandr_mode(modes.replace(" +", "*+"), None), ("1920x1080", 72))
+
     def test_displayid_high_bandwidth_modes(self):
         size, hz = launcher.parse_xrandr_mode(UHD_HIGH_HZ, "DP-1")
         self.assertEqual(size, "3840x2160")

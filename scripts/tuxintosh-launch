@@ -450,8 +450,9 @@ def panel_rate(hz):
     return min(300, max(10, hz))
 
 def parse_xrandr_mode(output, monitor):
-    # Extract the active mode (* marker) for the selected output, or the
-    # primary/first connected output when no monitor name was supplied.
+    # Prefer the output's native (+) size, falling back to its active (*)
+    # size. Pick the fastest advertised timing only at that resolution.
+    # Never reconfigure the caller's desktop.
     blocks = []
     current = None
     for line in output.splitlines():
@@ -473,19 +474,24 @@ def parse_xrandr_mode(output, monitor):
         chosen = next((b for b in blocks if b[1]), blocks[0] if blocks else None)
     if chosen is None:
         return None, None
+    preferred = active = None
+    rates = {}
     for row in chosen[2]:
-        if "*" not in row:
+        mode = re.fullmatch(r"\s*([0-9]{3,4})x([0-9]{3,4})\s+(.+)", row)
+        if not mode or not all(320 <= int(n) <= 4095 for n in mode.group(1, 2)):
             continue
-        size = re.match(r"^\s*([0-9]+)x([0-9]+)\b", row)
-        rate = re.search(r"([0-9]+(?:\.[0-9]+)?)\*", row)
-        if not (size and rate):
-            continue
-        w, h = int(size[1]), int(size[2])
-        if not (320 <= w <= 4095 and 320 <= h <= 4095):
-            continue
-        hz = panel_rate(round(float(rate[1])))
-        return f"{w}x{h}", hz
-    return None, None
+        size = f"{mode[1]}x{mode[2]}"
+        for timing in re.finditer(r"(?<!\S)([0-9]{1,4}(?:\.[0-9]+)?)(\*?\s*\+?)(?!\S)", mode[3]):
+            hz = float(timing[1])
+            if not 10 <= hz <= 1000:
+                continue
+            if "+" in timing[2] and preferred is None:
+                preferred = size
+            if "*" in timing[2]:
+                active = size
+            rates[size] = max(hz, rates.get(size, 0))
+    size = preferred or active
+    return (size, panel_rate(round(rates[size]))) if size else (None, None)
 
 def detect_display_mode(monitor):
     try:
