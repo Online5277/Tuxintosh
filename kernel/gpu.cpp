@@ -233,6 +233,9 @@ void reset_reads() {
 }
 int g_plain_pid = 0;
 
+// The display's connection to the host, used by the thread that shows swaps.
+int g_display_fd = -1;
+
 // The surface RAM's file here: -1 before the first ask, -2 where the host has none.
 std::mutex g_ram_lock;
 int g_ram_fd = -1;
@@ -352,9 +355,22 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   } while (n < 0 && (errno == EINTR || (ram && errno == EAGAIN)));
   if (n < 0) return false;  // No ancillary data was received.
   int got = -1;
-  for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm))
-    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) memcpy(&got, CMSG_DATA(cm), sizeof got);
   bool ok = n >= static_cast<ssize_t>(sizeof rp) && (reply.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) == 0;
+  // Alignment padding may fit a second fd. Even on truncation recvmsg
+  // installs every descriptor that fits, so account for all of them.
+  for (auto* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm)) {
+    if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) continue;
+    for (size_t off = 0; CMSG_LEN(off + sizeof(int)) <= cm->cmsg_len; off += sizeof(int)) {
+      int received;
+      memcpy(&received, CMSG_DATA(cm) + off, sizeof received);
+      if (got >= 0) {
+        ::close(received);
+        ok = false;
+      } else {
+        got = received;
+      }
+    }
+  }
   if (ok) {
     memcpy(&rp, recv_buf, sizeof rp);
     ok = sizeof rp + rp.struct_out_size == static_cast<size_t>(n) && rp.scalars_out <= gpulink::kScalars;
@@ -729,6 +745,8 @@ void reset_after_fork() {
   g_plain.clear();
   g_plain_pid = getpid();
   reset_reads();
+  if (g_display_fd >= 0) ::close(g_display_fd);
+  g_display_fd = -1;
   if (g_ram_fd < kPrivateFd) {
     if (same_ram(g_ram_fd)) ::close(g_ram_fd);
     g_ram_fd = -1;
@@ -915,17 +933,8 @@ void event_port_gone(uint64_t name) {
 }
 
 namespace {
-// The display's connection to the host: the thread that shows swaps is its only user.
-int g_display_fd = -1;
-int g_display_pid = 0;
-
 int32_t display_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr) {
   if (g_host.empty()) return kIOReturnUnsupported;
-  if (g_display_pid != getpid()) {  // a fork's child: the parent's connection is not its own
-    if (g_display_fd >= 0) ::close(g_display_fd);
-    g_display_fd = -1;
-    g_display_pid = getpid();
-  }
   if (g_display_fd < 0) g_display_fd = dial();
   if (g_display_fd < 0) return kIOReturnNotReady;
   const int32_t r = plain_call(g_display_fd, op, in, out0);
@@ -982,7 +991,10 @@ ScanoutLease* scanout_slot(uint32_t surface, unsigned head) {
   ScanoutLease* free = nullptr;
   bool blocked = false;
   for (auto& r : g_reads[head]) {
-    if (r.busy) continue;
+    if (r.busy) {
+      blocked |= r.surface == surface;
+      continue;
+    }
     if (r.fd >= 0) {
       char ignored;
       if (recv(r.fd, &ignored, 1, MSG_DONTWAIT | MSG_TRUNC) < 0 &&

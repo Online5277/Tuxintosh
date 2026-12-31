@@ -61,6 +61,24 @@ int backing(const char* name) {
   return fd;
 }
 
+static void send_ram_reply(int peer, int ram, unsigned count = 1) {
+  int files[] = {ram, ram, ram};
+  assert(count <= 3);
+  gl::Reply rp{};
+  rp.scalars_out = 1;
+  rp.out[0] = kBytes;
+  alignas(cmsghdr) char ctl[CMSG_SPACE(sizeof files)]{};
+  msghdr msg{};
+  iovec part{&rp, sizeof rp};
+  msg.msg_iov = &part; msg.msg_iovlen = 1;
+  msg.msg_control = ctl; msg.msg_controllen = CMSG_SPACE(count * sizeof(int));
+  cmsghdr* c = CMSG_FIRSTHDR(&msg);
+  c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS;
+  c->cmsg_len = CMSG_LEN(count * sizeof(int));
+  memcpy(CMSG_DATA(c), files, count * sizeof(int));
+  assert(sendmsg(peer, &msg, MSG_NOSIGNAL) == sizeof rp);
+}
+
 void serve(int sock, int ram) {
   alarm(20);  // do not leave a mock host behind if an assertion in the parent fails
   int n = 0;
@@ -72,19 +90,7 @@ void serve(int sock, int ram) {
     if (size == 0) { assert(n >= 5); _exit(0); }
     assert(size == sizeof rq && rq.magic == gl::kMagic && rq.op == gl::kSurfaceRam);
     if (!n++) { close(peer); continue; }  // temporary connection loss, not a permanent refusal
-    gl::Reply rp{};
-    rp.scalars_out = 1;
-    rp.out[0] = kBytes;
-    alignas(cmsghdr) char ctl[CMSG_SPACE(sizeof ram)]{};
-    msghdr msg{};
-    iovec part{&rp, sizeof rp};
-    msg.msg_iov = &part; msg.msg_iovlen = 1;
-    msg.msg_control = ctl; msg.msg_controllen = sizeof ctl;
-    cmsghdr* c = CMSG_FIRSTHDR(&msg);
-    c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS;
-    c->cmsg_len = CMSG_LEN(sizeof ram);
-    memcpy(CMSG_DATA(c), &ram, sizeof ram);
-    assert(sendmsg(peer, &msg, MSG_NOSIGNAL) == sizeof rp);
+    send_ram_reply(peer, ram);
     close(peer);
   }
 }
@@ -130,6 +136,63 @@ void check_child(int reference) {
   _exit(0);
 }
 
+static void check_reply_fds() {
+  // A second fd can fit in the padding of CMSG_SPACE(sizeof(int)). With
+  // more fds, recvmsg installs a prefix before reporting MSG_CTRUNC.
+  for (unsigned count : {1u, 2u, 3u}) {
+    int pair[2], pipefd[2];
+    assert(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+    assert(!pipe2(pipefd, O_NONBLOCK | O_CLOEXEC));
+    send_ram_reply(pair[1], pipefd[1], count);
+    close(pipefd[1]);
+
+    gl::Request rq{};
+    rq.magic = gl::kMagic;
+    rq.op = gl::kSurfaceRam;
+    gl::Reply rp{};
+    std::vector<uint8_t> bytes;
+    int received = -1;
+    bool ok = gpu::exchange(pair[0], rq, nullptr, rp, bytes, &received);
+    if (received >= 0) {
+      assert(fcntl(received, F_GETFD) == FD_CLOEXEC);
+      close(received);
+    }
+    char ch;
+    assert(read(pipefd[0], &ch, 1) == 0);  // EOF only once every writer is closed
+    assert(ok == (count == 1) && (received >= 0) == ok);
+    close(pipefd[0]);
+    close(pair[0]);
+    close(pair[1]);
+  }
+}
+
+static void check_display_fork() {
+  int pair[2];
+  assert(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+  gpu::g_display_fd = pair[0];
+  const pid_t pid = fork();
+  assert(pid >= 0);
+  if (!pid) {
+    gpu::reset_after_fork();
+    assert(fcntl(pair[0], F_GETFD) == -1 && errno == EBADF);
+    // A spawn file action can reuse the display socket's number before
+    // the child's first swap. No deferred close may touch that new file.
+    assert(dup2(pair[1], pair[0]) == pair[0]);
+    gpu::g_host = "/dev/null/no-display";
+    assert(!gpu::event_wait(1, 1, 1));
+    assert(fcntl(pair[0], F_GETFD) >= 0);
+    _exit(0);
+  }
+  int status;
+  assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+  assert(send(pair[1], "x", 1, MSG_NOSIGNAL) == 1);
+  char ch;
+  assert(recv(pair[0], &ch, 1, MSG_DONTWAIT) == 1 && ch == 'x');
+  close(pair[0]);
+  close(pair[1]);
+  gpu::g_display_fd = -1;
+}
+
 static void check_scanout_slots() {
   // No host or graphics hardware. Occupy both connections on each head,
   // first with active requests, then with requests missing their deadlines.
@@ -143,6 +206,7 @@ static void check_scanout_slots() {
       assert(slot);
       *slot = {pair[0], 10 + i, true};
       peers[head][i] = pair[1];
+      assert(!gpu::scanout_slot(10 + i, head));
     }
     assert(!gpu::scanout_slot(12, head));
     for (auto& slot : gpu::g_reads[head]) slot.busy = false;
@@ -229,6 +293,8 @@ static void check_gl_windows() {
 #endif
 
 int main() {
+  check_reply_fds();
+  check_display_fork();
   check_scanout_slots();
   static iosurface::Table table{};
   iosurface::g = &table;
