@@ -111,7 +111,14 @@ class Dma {
     static void makeParams(wl_client* c,wl_resource* r,uint32_t id){
         // Newer wayland-protocols append a request for version 6. The global stops at
         // version 4, so leave that entry out: it is null where the header has it.
-        static const struct zwp_linux_buffer_params_v1_interface iface{destroy,add,asyncCreate,create};
+        static const auto iface=[]{
+            struct zwp_linux_buffer_params_v1_interface handlers{};
+            handlers.destroy=destroy;
+            handlers.add=add;
+            handlers.create=asyncCreate;
+            handlers.create_immed=create;
+            return handlers;
+        }();
         auto* v=wl_resource_create(c,&zwp_linux_buffer_params_v1_interface,wl_resource_get_version(r),id);
         if(!v){wl_client_post_no_memory(c);return;}
         wl_resource_set_implementation(v,&iface,new Params{owner(r)},[](wl_resource* p){delete params(p);});
