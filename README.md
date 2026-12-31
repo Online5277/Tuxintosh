@@ -48,6 +48,7 @@ The [readiness score](docs/desktop-readiness.md) estimates how usable Tuxintosh 
 | [Screen recording and sharing](desktop/guest/README.md#real-time-h264) | Apple’s screenshot toolbar saved a movie with moving video. Compatible apps share an H.264 startup fix. Remote playback depends on the app and network. |
 | [Mouse capture](shell/RelativeInput.cpp) | Automatic capture follows Linux pointer speed and lets native Mac apps lock and recenter the cursor. The input queue retries missed notifications and combines motion during bursts. |
 | [ZIP extraction](tests/intel_zip.sh) | The Mac extractor can restore file and folder timestamps without failing on unused bytes in Darwin's timestamp fields. The fix preserves existing permission checks. |
+| [Mac app startup](tests/intel_low_pie.c) | The Intel loader can relocate apps built with a small page-zero region, including Go executables. Vencord Installer opened and responded to input in an offline test. |
 | [Steam for macOS](tests/intel_tcp_owner.c) | The native Mac client updated and reached the sign-in screen on a fresh install and a relaunch. Signing in and running games through the Mac client remain untested. |
 | [Apple Account](desktop/guest/README.md#apple-account-support) | The signed-out App Store loaded its live catalog. Local file notifications work for both Drive folders. Sign-in, remote sync and downloads still need testing. |
 

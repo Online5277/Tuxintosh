@@ -1079,6 +1079,56 @@ static int image_header(int fd, uint32_t filetype, bool scripts, struct stat& st
   return 0;
 }
 
+static constexpr uint64_t kMainStackTop = 0x170000000ull;
+
+#ifdef __x86_64__
+static constexpr uint64_t kMaxMainStack = 64ull << 20;
+
+// Some linkers (including Go's) use a small __PAGEZERO. The guest VM starts
+// at 4 GiB, so mapping each segment at its preferred address would discard
+// the Mach header and possibly the entire image. Move the whole PIE by one
+// delta and let dyld apply its normal rebases against the original header.
+static int executable_slide(const macho::Header& header, const uint8_t* cmds, uint64_t limit,
+                            uint64_t* slide) {
+  uint64_t preferred = UINT64_MAX, low = UINT64_MAX, high = 0, guard = 0;
+  bool dyld = false;
+  for (uint32_t i = 0, off = 0; i < header.ncmds; ++i) {
+    uint32_t cmd, size = macho::command_at(cmds, header.sizeofcmds, off, &cmd);
+    if (!size) return 8;
+    const uint8_t* c = cmds + off;
+    off += size;
+    if (cmd == 0xe /* LC_LOAD_DYLINKER */ && size >= 12) dyld = true;
+    if (cmd != 0x19 /* LC_SEGMENT_64 */) continue;
+    if (size < 72) return 8;
+    const uint64_t addr = rd<uint64_t>(c + 24), mem = rd<uint64_t>(c + 32);
+    if (!mem) continue;  // File-only data, e.g. Go's __DWARF, is never mapped.
+    const uint64_t pos = rd<uint64_t>(c + 40), bytes = rd<uint64_t>(c + 48);
+    if (!pos && bytes) {
+      if (preferred != UINT64_MAX) return 8;
+      if (addr >= vm::kGuestLo) return 0;  // Normal image, keep its layout.
+      if (!(header.flags & 0x200000 /* MH_PIE */) ||
+          bytes < macho::kHeaderSize + uint64_t(header.sizeofcmds)) return 8;
+      preferred = addr;
+    }
+    if (!addr && !bytes && !rd<uint32_t>(c + 60)) {
+      guard = std::max(guard, mem);
+      continue;
+    }
+    if (addr != vm::round_down(addr) || addr >= vm::kGuestHi || mem > vm::kGuestHi - addr ||
+        bytes > mem || pos > limit || bytes > limit - pos) return 8;
+    low = std::min(low, addr);
+    high = std::max(high, addr + mem);
+  }
+  // Only dyld can rebase the image. Keep the null guard outside the mapped
+  // span and leave room for the largest main stack and its guard page.
+  if (!dyld || preferred == UINT64_MAX || low != preferred || guard > preferred) return 8;
+  constexpr uint64_t stack_guard = kMainStackTop - kMaxMainStack - vm::kPage;
+  if (high - low > stack_guard - vm::kGuestLo || !vm::is_free(vm::kGuestLo, high - low)) return 12;
+  *slide = vm::kGuestLo - preferred;
+  return 0;
+}
+#endif
+
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   char host[path::kMax];
   if (int e = path::resolve(guest_path, true, host)) return e;
@@ -1110,6 +1160,11 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   const long host_page = sysconf(_SC_PAGESIZE);
   // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
   uint64_t slide = 0, dyld_tramp = 0;
+#ifdef __x86_64__
+  if (filetype == 2) {
+    if (int e = executable_slide(header, cmds, limit, &slide)) { close(fd); return e; }
+  }
+#endif
   if (filetype == 7) {
     uint64_t total = 0;
     for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
@@ -1265,14 +1320,14 @@ int map_dylinker(const char* guest_path, Image* out) { return map_macho(guest_pa
 
 uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const char* const* argv,
                      const char* const* envp, uint64_t* stack_lo, uint64_t* stack_hi, uint32_t main_thread_port) {
-  constexpr uint64_t kTop = 0x170000000ull;
+  constexpr uint64_t kTop = kMainStackTop;
   uint64_t size = 8 << 20;
 #ifdef __x86_64__
   // Expand a Mac program's main stack for the linker's -stack_size.
   // Keep at least the default for arguments and dyld. Bound before rounding
   // (i386/vmparam.h: DFLSSIZ 8 MiB, MAXSSIZ 64 MiB) and retain the guard.
   if (exe.platform == 1 && exe.stack_size > size) {
-    uint64_t requested = vm::round_up(std::min<uint64_t>(exe.stack_size, 64ull << 20));
+    uint64_t requested = vm::round_up(std::min(exe.stack_size, kMaxMainStack));
     if (vm::is_free(kTop - requested - vm::kPage, requested + vm::kPage))
       size = requested;
   }
