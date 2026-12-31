@@ -365,6 +365,86 @@ class Cases(unittest.TestCase):
             self.assertEqual(login.main(), 77)
         system.execve.assert_not_called()
 
+    def test_vrr_global_and_headroom_pacing(self):
+        # Fixed-refresh panels keep exact native rate; VRR panels enable global VRR
+        # and stay cleanly inside the VRR ceiling with ~0.25 ms headroom.
+        for hz, expected in ((60, 58), (120, 116), (144, 139), (165, 158), (180, 172), (240, 227), (300, 280)):
+            self.assertEqual(displays.vrr_paced_rate(hz, True), expected)
+            self.assertEqual(displays.vrr_paced_rate(hz, False), hz)
+        vrr_screen = displays.screen(monitor("eDP-1", width=1920, height=1200, refreshRate=165.0, vrr=True))
+        self.assertTrue(vrr_screen.vrr)
+        self.assertEqual(displays.arguments([vrr_screen])[-1], "158")
+        lua = displays.render([vrr_screen])
+        self.assertIn("hl.config({misc={vrr=1}})", lua)
+        self.assertIn('output="eDP-1", mode="preferred", position="0x0", scale=1, vrr=1', lua)
+        with patch.dict("os.environ", TUX_VRR_PACING="0"):
+            self.assertEqual(displays.arguments([vrr_screen])[-1], "165")
+
+    def test_hardware_toggle_state_persistence_and_restore(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("device_state", ROOT / "session/device_state.py")
+        ds = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ds)
+        state_file = self.base / "device-state.json"
+        self.assertEqual(ds.load_state(state_file), {})
+        calls = []
+
+        def fake_run(argv, env=None, timeout=2.0):
+            calls.append(argv)
+            if argv[:2] == ["wpctl", "get-volume"]:
+                return 0, "Volume: 0.70 [MUTED]\n"
+            if "-j" in argv and "devices" in argv:
+                return 0, json.dumps({"mice": [
+                    {"name": "asue120a:00-04f3:319b-touchpad"},
+                    {"name": "asue120a:00-04f3:319b-mouse"},
+                    {"name": "usb-mouse"},
+                ]})
+            return 0, "ok"
+
+        with patch.object(ds, "_run", side_effect=fake_run):
+            self.assertTrue(ds.toggle_mic_mute(state_file, env={}))
+            self.assertTrue(ds.toggle_speaker_mute(state_file, env={}))
+            self.assertTrue(ds.toggle_touchpad(state_file, env={}))
+            self.assertEqual(
+                ds.load_state(state_file),
+                {"mic_muted": True, "speaker_muted": True, "touchpad_disabled": True},
+            )
+            calls.clear()
+            ds.restore_state(state_file, env={}, retries=1)
+            self.assertIn(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "1"], calls)
+            self.assertIn(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"], calls)
+            self.assertIn(
+                ["hyprctl", "eval", 'hl.device({name="asue120a:00-04f3:319b-touchpad", enabled=false})'],
+                calls,
+            )
+            self.assertIn(
+                ["hyprctl", "eval", 'hl.device({name="asue120a:00-04f3:319b-mouse", enabled=false})'],
+                calls,
+            )
+        # Legacy Hyprland fallback when `eval` returns "unknown request".
+        legacy_calls = []
+
+        def legacy_run(argv, env=None, timeout=2.0):
+            legacy_calls.append(argv)
+            if "-j" in argv and "devices" in argv:
+                return 0, json.dumps({"mice": [{"name": "elan-touchpad"}]})
+            if "eval" in argv:
+                return 0, "unknown request"
+            return 0, "ok"
+
+        with patch.object(ds, "_run", side_effect=legacy_run):
+            self.assertTrue(ds.apply_touchpad_disabled(True, env={}))
+            self.assertIn(["hyprctl", "keyword", "device[elan-touchpad]:enabled", "false"], legacy_calls)
+        # Corrupt file must fail closed to empty state without crashing.
+        state_file.write_text("{broken")
+        self.assertEqual(ds.load_state(state_file), {})
+
+    def test_normalize_priority_resets_degraded_nice(self):
+        with patch.object(login.os, "getpriority", return_value=16), \
+             patch.object(login.os, "setpriority") as setp:
+            login.normalize_priority()
+            setp.assert_called_once_with(login.os.PRIO_PROCESS, 0, 0)
+
     def test_recovery_choices(self):
         opt = Namespace(reason="blocked", alive=True, no_safe=False, no_previous=False)
         self.assertEqual(list(recovery.menu(opt)), ["restart", "logout"])

@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -22,8 +23,37 @@ HOME = Path.home()
 PY = '/usr/bin/python3'
 STATE = HOME / '.local/state/tuxintosh-session'
 READY_KEYS = ('WAYLAND_DISPLAY', 'DISPLAY', 'XAUTHORITY', 'HYPRLAND_INSTANCE_SIGNATURE', 'XDG_CURRENT_DESKTOP', 'HYPRLAND_CMD')
-EVENTS = ('session', 'emergency', 'ready', 'outputs')
+EVENTS = ('session', 'emergency', 'ready', 'outputs',
+          'mic-mute', 'volume-mute', 'volume-up', 'volume-down',
+          'brightness-up', 'brightness-down',
+          'touchpad-toggle', 'touchpad-off', 'touchpad-on')
 STABLE = 120
+
+
+def normalize_priority():
+    """Reset degraded CPU nice and IDLE I/O class inherited from display managers.
+
+    Policy daemons such as ananicy-cpp assign display managers (plasmalogin,
+    sddm, gdm, lightdm, greetd) to low-priority Launcher/BG_CPUIO profiles
+    (e.g. nice +16 and IOPRIO_CLASS_IDLE). Because a standalone session is
+    spawned directly by the display manager instead of systemd --user, the
+    entire compositor, GPU server, and audio stack would otherwise inherit
+    background CPU/IO starvation.
+    """
+    with contextlib.suppress(OSError):
+        if os.getpriority(os.PRIO_PROCESS, 0) > 0:
+            os.setpriority(os.PRIO_PROCESS, 0, 0)
+    with contextlib.suppress(OSError, AttributeError):
+        import ctypes
+        libc = ctypes.CDLL('libc.so.6')
+        # Linux x86_64 SYS_ioprio_get=252, SYS_ioprio_set=251, IOPRIO_WHO_PROCESS=1
+        current = libc.syscall(252, 1, 0)
+        if current >= 0:
+            cls = current >> 13
+            data = current & 0x1fff
+            if cls == 3 or (cls == 2 and data > 4):
+                # IOPRIO_CLASS_BE=2, normal priority=4
+                libc.syscall(251, 1, 0, (2 << 13) | 4)
 
 
 def record(text):
@@ -710,6 +740,7 @@ def handle_volume(action):
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
             pct, muted = _wpctl_read_volume('@DEFAULT_AUDIO_SINK@')
             if pct is not None:
+                _persist_device_state('speaker_muted', muted)
                 _hud('Volume', 'Muted' if muted else f'{pct}%', icon='volume',
                      level=pct / 100.0, accent='red' if muted else 'blue', muted=muted)
             return 0
@@ -717,6 +748,7 @@ def handle_volume(action):
             subprocess.run([wpctl, 'set-mute', '@DEFAULT_AUDIO_SOURCE@', 'toggle'],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
             _, muted = _wpctl_read_volume('@DEFAULT_AUDIO_SOURCE@')
+            _persist_device_state('mic_muted', muted)
             _hud('Microphone', 'Muted' if muted else 'Active', icon='mic',
                  accent='red' if muted else 'green', muted=muted,
                  note='Audio input muted' if muted else 'Audio input live')
@@ -724,6 +756,21 @@ def handle_volume(action):
     except (OSError, subprocess.SubprocessError):
         return 1
     return 64
+
+
+def _device_state():
+    path = HERE / 'device_state.py'
+    return runpy.run_path(str(path)) if path.is_file() else None
+
+
+def _persist_device_state(key, value):
+    api = _device_state()
+    if api is None:
+        return
+    path = STATE / 'device-state.json'
+    state = api['load_state'](path)
+    state[key] = bool(value)
+    api['save_state'](state, path)
 
 
 def handle_touchpad(action):
@@ -749,16 +796,15 @@ def handle_touchpad(action):
             sibling = prefix + '-mouse'
             if sibling in mice and sibling not in targets:
                 targets.append(sibling)
-    state_file = Path(env['XDG_RUNTIME_DIR']) / 'tuxintosh-touchpad.state'
+    api = _device_state()
+    state_file = STATE / 'device-state.json'
+    saved = api['load_state'](state_file).get('touchpad_disabled') if api else None
     if action == 'on':
         enable = True
     elif action == 'off':
         enable = False
     else:
-        cur = '1'
-        with contextlib.suppress(OSError):
-            cur = state_file.read_text().strip() or '1'
-        enable = (cur == '0')
+        enable = bool(saved)
     lua_val = 'true' if enable else 'false'
     ok = False
     for name in targets:
@@ -775,8 +821,10 @@ def handle_touchpad(action):
             pass
     if not ok:
         return 1
-    with contextlib.suppress(OSError):
-        state_file.write_text('1\n' if enable else '0\n')
+    if api:
+        state = api['load_state'](state_file)
+        state['touchpad_disabled'] = not enable
+        api['save_state'](state, state_file)
     _hud('Touchpad', 'Enabled' if enable else 'Disabled', icon='touchpad',
          accent='green' if enable else 'amber', muted=not enable,
          note='Built-in trackpad active' if enable else 'Built-in trackpad locked')
@@ -900,6 +948,7 @@ def main():
     # display into systemd --user or the user's normal desktop bus.
     if not configuration():
         return 78
+    normalize_priority()
     if sys.argv[1] == 'login':
         env = dict(os.environ, TUX_PRIVATE_BUS='1', XDG_SESSION_DESKTOP='Tuxintosh',
                  XDG_CURRENT_DESKTOP='Hyprland', XDG_SESSION_TYPE='wayland')
@@ -959,8 +1008,46 @@ def main():
                         layout.env = guest
                         mgr = Controller(guest, layout)
                         record('Compositor ready')
+                        dev_mod = HERE / 'device_state.py'
+                        if dev_mod.is_file():
+                            dev_api = runpy.run_path(str(dev_mod))
+                            threading.Thread(
+                                target=dev_api['restore_state'],
+                                args=(STATE / 'device-state.json', guest),
+                                daemon=True,
+                            ).start()
                     elif mgr and k == 'outputs':
                         layout.restore()
+                    elif mgr and k in ('mic-mute', 'volume-mute', 'volume-up', 'volume-down',
+                                       'brightness-up', 'brightness-down',
+                                       'touchpad-toggle', 'touchpad-off', 'touchpad-on'):
+                        dev_mod = HERE / 'device_state.py'
+                        if dev_mod.is_file():
+                            dev_api = runpy.run_path(str(dev_mod))
+                            sp = STATE / 'device-state.json'
+                            if k == 'mic-mute':
+                                muted = dev_api['toggle_mic_mute'](sp, mgr.env)
+                                record('Mic ' + ('muted' if muted else 'unmuted'))
+                            elif k == 'volume-mute':
+                                muted = dev_api['toggle_speaker_mute'](sp, mgr.env)
+                                record('Speaker ' + ('muted' if muted else 'unmuted'))
+                            elif k == 'volume-up':
+                                dev_api['adjust_volume'](5, mgr.env)
+                            elif k == 'volume-down':
+                                dev_api['adjust_volume'](-5, mgr.env)
+                            elif k == 'brightness-up':
+                                dev_api['adjust_brightness'](5, mgr.env)
+                            elif k == 'brightness-down':
+                                dev_api['adjust_brightness'](-5, mgr.env)
+                            elif k == 'touchpad-toggle':
+                                off = dev_api['toggle_touchpad'](sp, mgr.env)
+                                record('Touchpad ' + ('disabled' if off else 'enabled'))
+                            elif k == 'touchpad-off':
+                                dev_api['set_touchpad_disabled'](True, sp, mgr.env)
+                                record('Touchpad disabled')
+                            elif k == 'touchpad-on':
+                                dev_api['set_touchpad_disabled'](False, sp, mgr.env)
+                                record('Touchpad enabled')
                     elif mgr and k:
                         mgr.on_command(k)
                     if mgr:
