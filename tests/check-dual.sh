@@ -30,3 +30,4 @@ for test in dual_registry panel_pair; do
   "$out/$test"
   "$out/$test" dual
 done
+"$out/dual_registry" dual high

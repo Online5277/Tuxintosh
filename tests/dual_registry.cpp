@@ -101,6 +101,7 @@ int main(int argc, char**) {
   intel_display::Shared shared{};
   intel_display::shared = &shared;
   const bool dual = argc > 1;
+  const bool high = argc > 2;
   hostlink::g_dual_panel = dual;
   auto add = [](int parent, const char* name, const char* cls) {
     int idx = static_cast<int>(g_nodes.size());
@@ -131,7 +132,10 @@ int main(int argc, char**) {
   set_prop(g_nodes[screen].props, "IODisplayEDIDOriginal", edid);
   set_prop(g_nodes[screen].props, "IODisplayPrefsKey",
       intel_display::string("IOService:/display@2/IONDRVFramebuffer/display0/AppleDisplay-756e6b6e-717"));
-  intel_mode(1920,1080,72);
+  if (high) {
+    hostlink::g_refresh_hz = 180;
+    intel_mode(2560,1440,180);
+  } else intel_mode(1920,1080,72);
   intel_display::attach();
   assert(intel_display::active() && intel_display::count() == 1u + dual);
   assert(num_of(g_nodes[accel].props, "DisplayPortCount") == 1u + dual);
@@ -148,6 +152,33 @@ int main(int argc, char**) {
     memcpy(request.data() + 4, &query, 4);
     return intel_display::attribute(selector, request, size, out);
   };
+  if (high) {
+    for (unsigned i = 0; i < 2; ++i) {
+      const auto& panel = intel_display::port(i);
+      const auto& props = g_nodes[panel.framebuffer].props;
+      assert(panel.width == 2560 && panel.height == 1440);
+      assert(num_of(props, "IOFBCurrentPixelClock") == 688536000);
+      assert(num_of(props, "IOFBCurrentPixelCount") == 2620*1460);
+      assert(panel.edid.size() == 256 && panel.edid[126] == 1);
+      const auto* bytes = reinterpret_cast<const uint8_t*>(panel.edid.data());
+      assert(bytes[12] == 0x31+i);
+      for (int block = 0; block < 2; ++block) {
+        std::string request(0x90, 0);
+        request[0] = i+1;
+        request[8] = block;
+        assert(!intel_display::attribute(0x986, request, request.size(), out));
+        assert(!memcmp(out.data()+12, bytes+128*block, 128));
+        uint8_t sum = 0;
+        for (unsigned j=12; j<140; ++j) sum += out[j];
+        assert(sum == 0);
+      }
+      assert(get(12) == 0x03171370 && get(17,1) == 3 && get(19,1) == 20);
+      assert(get(20,3)+1 == 68854 && (get(23,1) & 0x80));
+      assert(get(24,2)+1 == 2560 && get(32,2)+1 == 1440);
+    }
+    puts("OK dual 1440p180, full clock and both EDID blocks");
+    return 0;
+  }
   auto pipe = [&](unsigned key, unsigned selector, const std::vector<uint64_t>& in, std::string data) {
     std::vector<uint64_t> scalars(1);
     uint64_t written = 0;

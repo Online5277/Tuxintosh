@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Display policy for the private login. Only the guest clock is synthesized."""
+import configparser
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -22,6 +24,27 @@ class Screen(NamedTuple):
     hz: int
     x: int
     y: int
+    # The compositor starts at the preferred resolution. Only use a faster
+    # advertised timing at exactly that size. Never interpolate a modeline.
+    mode: str = "preferred"
+
+
+def native_mode(row, width, height):
+    modes = row.get("availableModes")
+    if not isinstance(modes, list):
+        return "preferred"
+    size = f"{width}x{height}"
+    fastest = 0
+    chosen = "preferred"
+    for mode in modes:
+        if not isinstance(mode, str) or len(mode) > 40:
+            continue
+        match = re.fullmatch(size + r"@([0-9]{1,4}(?:\.[0-9]{1,6})?)Hz", mode)
+        if match:
+            hz = float(match[1])
+            if fastest < hz and 10 <= hz <= 1000:
+                fastest, chosen = hz, mode[:-2]
+    return chosen if fastest + 0.01 >= row["refreshRate"] else "preferred"
 
 
 def screen(row):
@@ -38,9 +61,8 @@ def screen(row):
     rate = row.get("refreshRate")
     if type(rate) not in (int, float) or not 10 <= rate <= 1000:
         return None
-    # See kernel/intel_timing.h and fit_edid_rate in scripts/tuxintosh-launch.
-    hz = min(round(rate), 300, 655350000 // ((w + 60) * (h + 20)))
-    return Screen(row["name"], w, h, hz, x, y)
+    hz = min(round(rate), 300)
+    return Screen(row["name"], w, h, hz, x, y, native_mode(row, w, h))
 
 
 def select_outputs(rows, primary=None, secondary=None, single=False):
@@ -78,13 +100,49 @@ def arguments(screens):
     return args
 
 
-def render(screens):
-    text = (HERE / "desktop.lua").read_text()
+def mouse_rules(path):
+    """Translate Plasma's per-device libinput preferences into private Lua rules."""
+    prefs = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        prefs.read(path, encoding="utf-8")
+    except (configparser.Error, UnicodeError):
+        return ""
+    rules = []
+    for section in prefs.sections():
+        match = re.fullmatch(r"Libinput\]\[[0-9]+\]\[[0-9]+\]\[([a-zA-Z0-9 ._+-]{1,128})", section)
+        if not match:
+            continue
+        name = match[1].lower().replace(" ", "-")
+        device = prefs[section]
+        values = []
+        try:
+            speed = device.getfloat("PointerAcceleration")
+            if speed is not None and -1 <= speed <= 1:
+                values.append(f"sensitivity={speed}")
+        except ValueError:
+            pass
+        profile = {"1": "flat", "2": "adaptive"}.get(device.get("PointerAccelerationProfile"))
+        if profile:
+            values.append(f'accel_profile="{profile}"')
+        for setting, option in (("NaturalScroll", "natural_scroll"), ("LeftHanded", "left_handed")):
+            value = device.get(setting, "").lower()
+            if value in ("true", "false"):
+                values.append(f"{option}={value}")
+        if values:
+            rules.append(f'hl.device({{name="{name}", {", ".join(values)}}})\n')
+    return "".join(rules)
+
+
+def render(screens, mouse=""):
+    text = (HERE / "desktop.lua").read_text() + mouse
     for index, output in enumerate(screens):
         if not valid_name(output.name):
             raise ValueError("Invalid connector name")
-        # Position only. Never request a custom physical timing.
-        text += (f'hl.monitor({{output="{output.name}", mode="preferred", '
+        mode = output.mode
+        if mode != "preferred" and not re.fullmatch(
+                rf"{output.width}x{output.height}@[0-9]{{1,4}}(?:\.[0-9]{{1,6}})?", mode):
+            raise ValueError("Invalid monitor mode")
+        text += (f'hl.monitor({{output="{output.name}", mode="{mode}", '
                  f'position="{index * output.width}x0", scale=1}})\n')
         if index == 0:
             text += f'hl.config({{cursor={{default_monitor="{output.name}"}}}})\n'
@@ -103,12 +161,14 @@ class Layout:
         self.primary = config.get("primary")
         self.secondary = config.get("secondary")
         self.single = config.get("single", False)
+        config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+        self.mouse = mouse_rules(config_home / "kcminputrc") if config_home.is_absolute() else ""
         self.env = None
         self.write(())
 
     def write(self, screens):
         staged = self.path.with_suffix(".next")
-        staged.write_text(render(screens))
+        staged.write_text(render(screens, self.mouse))
         staged.replace(self.path)
 
     def ctl(self, *args):
@@ -159,14 +219,22 @@ class Layout:
         loaded = self.ctl("reload") is not None
         if len(selected) == 2:
             left, right = selected
-            if loaded:
-                # The preferred mode may change the refresh rate. Use the
-                # settled pair, never rates from before the compositor reload.
+            for fallback in (False, True):
+                if fallback:
+                    if all(s.mode == "preferred" for s in selected):
+                        break
+                    self.write(tuple(s._replace(mode="preferred") for s in selected))
+                    loaded = self.ctl("reload") is not None
+                if not loaded:
+                    continue
+                # Confirm the settled pair, retrying preferred timings before
+                # allowing an unsupported refresh to cost the second screen.
                 previous = ()
                 for _ in range(6):
                     time.sleep(.2)
                     current = select_outputs(self.outputs(), left.name, right.name)
                     if (len(current) == 2 and current == previous and
+                            (current[0].width, current[0].height) == (left.width, left.height) and
                             (current[0].x, current[0].y) == (0, 0) and
                             (current[1].x, current[1].y) == (current[0].width, 0)):
                         self.log("Verified two aligned outputs")
@@ -176,7 +244,7 @@ class Layout:
             self.log("Could not confirm dual layout, retrying on next boot")
             self._default_layout()
         if loaded or len(selected) == 2:
-            # A preferred-mode reload can also change a lone output. Keep
+            # A mode reload can also change a lone output. Keep
             # the selected connector if present, and never promote a late
             # second display during an explicitly single guest boot.
             primary = selected[0].name if len(selected) == 1 else self.primary

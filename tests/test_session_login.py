@@ -57,10 +57,49 @@ class Cases(unittest.TestCase):
                          ["--primary", "DP-2", "--size", "1920x1080", "--rate", "60",
                           "--secondary", "HDMI-A-1"])
         self.assertEqual(displays.arguments(screens[:1])[-1], "75")
-        for w, h, hz, expected in ((1920, 1200, 164.87, 165), (3840, 2160, 144, 77),
+        for w, h, hz, expected in ((1920, 1200, 164.87, 165), (3840, 2160, 144, 144),
+                                   (2560, 1440, 179.95, 180),
                                    (1280, 720, 360, 300)):
             s = displays.screen(monitor("eDP-1", width=w, height=h, refreshRate=hz))
             self.assertEqual(displays.arguments([s])[-3:], [f"{w}x{h}", "--rate", str(expected)])
+
+    def test_private_mouse_preferences(self):
+        settings = self.base / "kcminputrc"
+        settings.write_text('[Libinput][1][2][Test USB Mouse]\nPointerAcceleration=-0.2\n'
+                            'PointerAccelerationProfile=1\nNaturalScroll=true\n'
+                            '[Libinput][1][3][Other]\nPointerAcceleration=nan\n'
+                            '[Libinput][1][4][evil";os.exit()]\nPointerAccelerationProfile=2\n')
+        with patch.dict("os.environ", XDG_CONFIG_HOME=str(self.base)):
+            layout = displays.Layout(self.base, Mock(), {})
+            for screens in ((), displays.select_outputs(self.rows)):
+                layout.write(screens)
+                text = layout.path.read_text()
+                self.assertIn('output="", mode="preferred"', text)
+                self.assertIn('name="test-usb-mouse", sensitivity=-0.2, accel_profile="flat", natural_scroll=true', text)
+                self.assertEqual(text.count('hl.device('), 1)
+        settings.write_text("[broken")
+        self.assertEqual(displays.mouse_rules(settings), "")
+
+    def test_native_rate_never_trades_pixels_for_refresh(self):
+        modes = ["1280x720@240.00Hz", "1920x1080@72.00Hz", "1920x1080@60.00Hz",
+                 '1920x1080@99"; os.exit()', None, "1920x1080@nanHz"]
+        rows = [monitor("DP-1", refreshRate=60, availableModes=modes),
+                monitor("DP-2", 1920, refreshRate=60, availableModes=["1920x1080@59.999Hz"])]
+        selected = displays.select_outputs(rows)
+        self.assertEqual(selected[0].mode, "1920x1080@72.00")
+        self.assertEqual(selected[1].mode, "1920x1080@59.999")
+        self.assertEqual(displays.arguments(selected)[5], "60")
+        self.assertNotIn("240", displays.render(selected))
+        for bad in (None, {}, ["1280x720@144Hz"], ["1920x1080@30Hz"]):
+            self.assertEqual(displays.screen(monitor("DP-1", availableModes=bad)).mode, "preferred")
+
+    @patch.object(displays.time, "sleep")
+    def test_restore_pair_before_single_fallback(self, sleep):
+        pair = json.dumps([dict(s, availableModes=["1920x1080@120.00Hz"]) for s in self.rows])
+        layout = displays.Layout(self.base, Mock(), {})
+        layout.ctl = Mock(side_effect=[pair, pair, "ok"] + ["[]"] * 6 + ["ok", pair, pair])
+        self.assertIn("--secondary", layout.launch_args(True))
+        self.assertNotIn("@120", layout.path.read_text())
 
     def test_overrides(self):
         for options in (dict(secondary="DP-2"), dict(primary="HDMI-A-1"),
