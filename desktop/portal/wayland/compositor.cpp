@@ -105,16 +105,14 @@ static bool publish(int dir,const QByteArray& name,const QByteArray& bytes,ino_t
 }
 #include "dma.h"
 #include "pointer.h"
+#include "data_device.h"
 #include "selection.h"
 #include "activation.h"
 #include "presentation.h"
-#include <QtWaylandCompositor/QWaylandDrag>
 #include <QtWaylandCompositor/private/qwaylandsurface_p.h>
+#include <QtWaylandCompositor/private/qwaylandoutput_p.h>
 #include <QtWaylandCompositor/private/qwaylandseat_p.h>
 #include <QtWaylandCompositor/private/qwaylandpointer_p.h>
-#include <QtWaylandCompositor/private/qwaylandxdgshell_p.h>
-#include <QtWaylandCompositor/private/qwldatadevice_p.h>
-#include <QtWaylandCompositor/private/qwldatadevicemanager_p.h>
 #include <QtWaylandCompositor/private/qwaylandxdgshell_p.h>
 struct Window {
     int id=0,container=0,sibling=0,stackRevision=0;
@@ -156,6 +154,7 @@ struct Portal : QObject {
     QWaylandCompositor comp;
     apf::Dma gpu;
     PointerBridge pointer;
+    DataDeviceBridge dataDevice;
     SelectionBridge selection;
     Activation activation;
     Presentation presentation;
@@ -164,11 +163,10 @@ struct Portal : QObject {
     // QtWaylandCompositor (including Qt 6.12) still advertises a v4 wl_seat
     // and a v1 wl_data_device_manager. Native Chromium/Electron clients batch
     // wheel input until wl_pointer.frame (v5) and never scroll on v4; modern
-    // GLFW clients (e.g. kitty 0.51+) require wl_data_device_manager v3.
-    // Offer v5 wl_seat (except to xwayland-satellite, which translates v4->v5)
-    // and v3 wl_data_device_manager through the same Qt objects.
+    // Offer v5 wl_seat (except to xwayland-satellite, which translates v4->v5).
+    // DataDeviceBridge supplies a spec-compliant v1-v3 wl_data_device_manager
+    // for clients including GLFW/kitty, Chromium and GTK4.
     wl_global* framedSeat=nullptr;
-    wl_global* dataMgr3=nullptr;
     static bool isSatellite(const wl_client* client){
         pid_t pid=0;
         wl_client_get_credentials(const_cast<wl_client*>(client),&pid,nullptr,nullptr);
@@ -180,8 +178,8 @@ struct Portal : QObject {
         const char* name=wl_global_get_interface(g)->name;
         if(!strcmp(name,"wl_seat"))
             return (g==portal->framedSeat)!=isSatellite(client);
-        if(portal->dataMgr3 && !strcmp(name,"wl_data_device_manager"))
-            return g==portal->dataMgr3;
+        if(portal->dataDevice.global() && !strcmp(name,"wl_data_device_manager"))
+            return g==portal->dataDevice.global();
         return true;
     }
     static void bindSeat(wl_client* client,void* context,uint32_t version,uint32_t id){
@@ -194,10 +192,6 @@ struct Portal : QObject {
 #else
         Q_UNUSED(resource);
 #endif
-    }
-    static void bindDataMgr(wl_client* client,void* context,uint32_t version,uint32_t id){
-        auto* mgr=QWaylandCompositorPrivate::get(&static_cast<Portal*>(context)->comp)->dataDeviceManager();
-        if(mgr)mgr->add(client,id,int(version));
     }
     // Qt's pointer implementation lacks frame boundaries as well. Finish
     // the departing client's leave even when the new focus is null.
@@ -267,7 +261,7 @@ struct Portal : QObject {
             };
             wl_resource_add_destroy_listener(handle,this);
         }
-    } dragSource, localDevice, hiddenPointer, imagePointer;
+    } hiddenPointer, imagePointer;
     uint32_t enterSerial=0;
     enum class CursorMode { Normal, Camera, Confined, Hidden, Image };
     struct CursorState {
@@ -353,7 +347,6 @@ struct Portal : QObject {
             sentCursor=state;cursorTime=now;
         }
     }
-    QPointer<QWaylandSurface> dragOrigin, localTarget;
     // Qt 6.4 implements only the v4 seat requests. Release v5 seat
     // resources after dispatch, never while a logger is inspecting them.
     // If the client disconnects first, cancel the pending idle callback.
@@ -383,7 +376,6 @@ struct Portal : QObject {
     bool pointerRebound=false;
     static void inputRequest(void* ptr,wl_protocol_logger_type dir,const wl_protocol_logger_message* msg){
         auto* portal=static_cast<Portal*>(ptr);
-        portal->selection.observeOwner(dir,msg);
         if(dir!=WL_PROTOCOL_LOGGER_REQUEST){
             if(msg->message_opcode==WL_POINTER_ENTER && msg->arguments_count==4 &&
                !strcmp(wl_resource_get_class(msg->resource),"wl_pointer")){
@@ -391,6 +383,11 @@ struct Portal : QObject {
                 portal->hiddenPointer.clear();
                 portal->imagePointer.clear();
             }
+            return;
+        }
+        if(msg->arguments_count==0 && !strcmp(msg->message->name,"commit") &&
+           !strcmp(wl_resource_get_class(msg->resource),"wl_surface")){
+            portal->presentation.commit(msg->resource);
             return;
         }
         // A null cursor surface requests software-drawn or invisible input.
@@ -429,55 +426,12 @@ struct Portal : QObject {
             SeatRelease::schedule(portal->comp.display(),msg->resource);
             return;
         }
-        if(msg->arguments_count==0 && !strcmp(msg->message->name,"commit") &&
-           !strcmp(wl_resource_get_class(msg->resource),"wl_surface")){
-            portal->presentation.commit(msg->resource);
-            return;
-        }
-        if(msg->arguments_count!=4 ||
-           strcmp(msg->message->name,"start_drag") || strcmp(wl_resource_get_class(msg->resource),"wl_data_device"))return;
-        portal->cancelDrag();
-        portal->dragSource.set(reinterpret_cast<wl_resource*>(msg->arguments[0].o));
     }
-    void leaveLocalDrag(){
-        if(localDevice.handle)wl_data_device_send_leave(localDevice.handle);
-        localDevice.clear();localTarget=nullptr;
-    }
-    // Internal drags may omit the source. Qt 6.4 unconditionally accesses
-    // the data offer even when there is none. Route these same-client
-    // gestures directly, keeping cross-client file transfers on Qt.
     void dragTo(QWaylandSurface* target,const QPointF& pt,bool drop){
-        auto* data=QWaylandSeatPrivate::get(seat)->dataDevice();
-        auto* resource=data && target ? data->resourceMap().value(target->waylandClient()) : nullptr;
-        if(!resource || (!dragSource.supplied && target->waylandClient()!=dragOrigin->waylandClient())){
-            leaveLocalDrag();
-            if(drop)cancelDrag();
-            return;
-        }
-        if(dragSource.supplied){
-            seat->drag()->dragMove(target,pt);
-            if(drop)seat->drag()->drop();
-        }else{
-            auto* device=resource->handle;
-            auto x=wl_fixed_from_double(pt.x()),y=wl_fixed_from_double(pt.y());
-            if(target!=localTarget || localDevice.handle!=device){
-                leaveLocalDrag();
-                localDevice.set(device);localTarget=target;
-                wl_data_device_send_enter(device,comp.nextSerial(),target->resource(),x,y,nullptr);
-            }
-            wl_data_device_send_motion(device,comp.currentTimeMsecs(),x,y);
-            if(drop){wl_data_device_send_drop(device);leaveLocalDrag();}
-        }
-        if(drop){dragOrigin=nullptr;dragSource.clear();}
+        dataDevice.dragTo(target,pt,drop);
     }
     void cancelDrag(){
-        leaveLocalDrag();
-        if(dragOrigin && seat->drag()){
-            seat->drag()->cancelDrag();
-            if(dragSource.handle)wl_data_source_send_cancelled(dragSource.handle);
-        }
-        dragOrigin=nullptr;
-        dragSource.clear();
+        dataDevice.cancelDrag();
     }
     // Wake on atomic file publication when the normal FIFO is unavailable
     // or saturated. Always drain the older FIFO packets before the files.
@@ -538,11 +492,15 @@ struct Portal : QObject {
             connect(n,&QSocketNotifier::activated,this,[this]{readGpu();});
         }
         seat=comp.defaultSeat();
-        // Qt still advertises v4 as of 6.12.
+        // Qt still advertises v4 seat and v1 data_device_manager as of 6.12.
         framedSeat=wl_global_create(comp.display(),&wl_seat_interface,5,this,bindSeat);
-        if(QWaylandCompositorPrivate::get(&comp)->dataDeviceManager())
-            dataMgr3=wl_global_create(comp.display(),&wl_data_device_manager_interface,3,this,bindDataMgr);
-        if(framedSeat || dataMgr3)wl_display_set_global_filter(comp.display(),seatFilter,this);
+        dataDevice.setup(&comp,[this](QWaylandSurface* origin){
+            const int owner=ownerOf(surfaceId(origin));
+            return owner && owner==ownerOf(mouse) && buttons.count(272);
+        },[this](wl_client* client,wl_resource* source,const std::vector<QByteArray>& mimes){
+            selection.onSelection(client,source,mimes);
+        });
+        if(framedSeat || dataDevice.global())wl_display_set_global_filter(comp.display(),seatFilter,this);
         // Emitted while dispatching the request inputRequest() just checked.
         connect(seat,&QWaylandSeat::cursorSurfaceRequest,this,[this](QWaylandSurface* s,int x,int y){
             if(!cursorAllowed)return;
@@ -553,11 +511,6 @@ struct Portal : QObject {
             cursorView.setSurface(s);
         });
         inputLogger=wl_display_add_protocol_logger(comp.display(),inputRequest,this);
-        if(auto* drag=seat->drag())connect(drag,&QWaylandDrag::dragStarted,this,[this,drag]{
-            dragOrigin=drag->origin();
-            const int owner=ownerOf(surfaceId(dragOrigin));
-            if(!owner || owner!=ownerOf(mouse) || !buttons.count(272))cancelDrag();
-        });
         // The compositor is offscreen. There is no parent QPA keyboard event
         // loop to update the modifier state when an evdev event is injected.
         const auto layout=qgetenv("TUXINTOSH_LAYOUT").isEmpty()?QByteArray("us"):qgetenv("TUXINTOSH_LAYOUT");
@@ -650,7 +603,7 @@ struct Portal : QObject {
             });
             p->sendConfigure(QRect(p->unconstrainedPosition(),p->positionerSize()));
         });
-        selection.setup(input);
+        selection.setup(input,[this](wl_client* client){dataDevice.cancelSelectionForClient(client);});
         activation.setup(comp.display(),[this]()->QWaylandSurface*{
             auto i=windows.find(keyboard);return i==windows.end()?nullptr:i->second.surface.data();
         },[this](QWaylandSurface* s){
@@ -711,6 +664,7 @@ struct Portal : QObject {
             presentation.present();
             updateCursor();
             output->sendFrameCallbacks();
+            presentation.present();
             wl_display_flush_clients(comp.display());
         };
         const auto fallback=[this,hz,pump]{
@@ -755,11 +709,9 @@ struct Portal : QObject {
         selection.cancel();
         while(!windows.empty())remove(windows.begin()->first);
         wl_display_destroy_clients(comp.display());
-        if(framedSeat || dataMgr3){
+        if(framedSeat || dataDevice.global())
             wl_display_set_global_filter(comp.display(),nullptr,nullptr);
-            if(framedSeat)wl_global_destroy(framedSeat);
-            if(dataMgr3)wl_global_destroy(dataMgr3);
-        }
+        if(framedSeat)wl_global_destroy(framedSeat);
         xkb_state_unref(state);
     }
     int surfaceId(QWaylandSurface* surface)const{
@@ -775,7 +727,7 @@ struct Portal : QObject {
         return 0;
     }
     bool isActive()const{
-        if(keyboard!=0 || !buttons.empty() || dragOrigin!=nullptr || pointer.captured() || pumpTick<60)
+        if(keyboard!=0 || !buttons.empty() || dataDevice.active() || pointer.captured() || pumpTick<60)
             return true;
         if(mouse!=0 && lastPointer.isValid() && lastPointer.elapsed()<500)
             return true;
@@ -856,7 +808,8 @@ struct Portal : QObject {
         if(stopping)QCoreApplication::exit(70);
     }
     void unpublish(Window& w, bool destroying=false) {
-        if(dragOrigin && (dragOrigin==w.surface || localTarget==w.surface))cancelDrag();
+        dataDevice.surfaceUnpublished(w.surface);
+        presentation.discardSurface(w.surface);
         w.dismissed=false;
         if(mouse==w.id){releaseButtons();clearPointerFocus();mouse=0;pointer.focus(0,nullptr,{});}
         // A client can destroy its focused surface before its xdg role is
@@ -969,7 +922,7 @@ struct Portal : QObject {
     void focus(int id, bool configurePrevious=true) {
         auto* target=id ? windows.at(id).surface.data() : nullptr;
         if(keyboard==id && seat->keyboardFocus()==target)return;
-        selection.cancel();activation.cancel();
+        selection.setFocused(target,uint32_t(id));activation.cancel();
         for(int k:keys)key(k,false);
         keys.clear();
         int old=keyboard;
@@ -1294,10 +1247,9 @@ struct Portal : QObject {
         // A second down of a held button or a fresh press during an active drag
         // indicates a missing release (menu, tab detach, popup or external picker).
         // Repair the old grab before routing this event so input never freezes.
-        if(press && (buttons.count(n[2]) || dragOrigin))releaseButtons();
-        if(dragOrigin && (!buttons.count(272) || !surfaceId(dragOrigin) ||
-                         (dragSource.supplied && !dragSource.handle)))releaseButtons();
-        if(dragOrigin){
+        if(press && (buttons.count(n[2]) || dataDevice.active()))releaseButtons();
+        if(dataDevice.active() && (!buttons.count(272) || !surfaceId(dataDevice.origin())))releaseButtons();
+        if(dataDevice.active()){
             if(x>=0 && y>=0 && x<w.size.width() && y<w.size.height()){
                 QPointF pt(x*double(w.destination.width())/w.size.width(),y*double(w.destination.height())/w.size.height());
                 dragTo(w.surface,pt,button && n[2]==272 && !n[3]);
@@ -1448,7 +1400,7 @@ int main(int argc,char**argv){
     const int h=std::clamp(qEnvironmentVariableIntValue("TUXINTOSH_HEIGHT")?:430,32,4096);
     const int sw=std::clamp(qEnvironmentVariableIntValue("TUXINTOSH_SCREEN_WIDTH")?:1184,64,16384);
     const int sh=std::clamp(qEnvironmentVariableIntValue("TUXINTOSH_SCREEN_HEIGHT")?:720,32,16384);
-    const int hz=std::clamp(qEnvironmentVariableIntValue("TUXINTOSH_HZ")?:72,10,240);
+    const int hz=std::clamp(qEnvironmentVariableIntValue("TUXINTOSH_HZ")?:72,10,300);
     int code;
     {
         Portal portal(bridge,in,{w,h},{sw,sh},hz);

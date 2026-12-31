@@ -490,6 +490,8 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
             [NSApp activateIgnoringOtherApps:YES];
             [_shell makeKeyAndOrderFront:nil];
             input(_key,"focus 1");
+    activeCopySurface=_key;
+    ensureClipOutReader();
         }
         [self syncModifiers:e.modifierFlags edge:0];
     }
@@ -564,7 +566,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     }
 }
 - (void)windowDidResignKey:(NSNotification *)n {
-    if(clipTarget==_key)endCopy();
+    resignCopy(_key);
     (void)n;memset(mods,0,sizeof mods);downEvent=nil;resizeEdges=0;hasLastMove=NO;input(_key,"focus 0");
 }
 - (void)publishMode:(const char *)kind value:(BOOL)value {
@@ -584,8 +586,10 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     dispatch_async(dispatch_get_main_queue(),^{[weakSelf applyActions];});
 }
 - (void)finishFull:(BOOL)full {
-    if(!_shell || (mode.busy!=TXEnter && mode.busy!=TXLeave))return;
-    if(txEndFull(&mode,full))[self publishMode:"fullscreen" value:full];
+    if(!_shell)return;
+    BOOL wasBusy=(mode.busy==TXEnter || mode.busy==TXLeave);
+    if(wasBusy ? txEndFull(&mode,full) : txSyncFull(&mode,full))
+        [self publishMode:"fullscreen" value:full];
     // A temporary exit solely to reach Dock must not reconfigure
     // a still-fullscreen Linux game to the restored window's size.
     if(full || !mode.full)[self resized];
@@ -606,7 +610,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     // instance a window that ceased to be fullscreen-capable mid-animation).
     unsigned ticket=mode.ticket;
     __weak Surface *weakSelf=self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,6*NSEC_PER_SEC),dispatch_get_main_queue(),^{
         Surface *view=weakSelf;
         if(!view.shell || view->mode.ticket!=ticket || view->mode.busy!=action)return;
         if(action==TXEnter || action==TXLeave)
@@ -789,9 +793,12 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
         NSRect parent=[owner.shell contentRectForFrameRect:owner.shell.frame];
         NSRect frame=NSMakeRect(NSMinX(parent)+[d[@"x"] doubleValue],
             NSMaxY(parent)-[d[@"y"] doubleValue]-size.height,size.width,size.height);
-        NSRect bounds=owner.shell.screen.visibleFrame;
-        frame.origin.x=MAX(NSMinX(bounds),MIN(frame.origin.x,NSMaxX(bounds)-size.width));
-        frame.origin.y=MAX(NSMinY(bounds),MIN(frame.origin.y,NSMaxY(bounds)-size.height));
+        NSScreen *scr=owner.shell.screen ?: NSScreen.mainScreen;
+        if(scr){
+            NSRect bounds=scr.visibleFrame;
+            frame.origin.x=MAX(NSMinX(bounds),MIN(frame.origin.x,NSMaxX(bounds)-size.width));
+            frame.origin.y=MAX(NSMinY(bounds),MIN(frame.origin.y,NSMaxY(bounds)-size.height));
+        }
         if(!NSEqualRects(frame,_shell.frame))[_shell setFrame:frame display:YES];
         if(!_shell.visible)[_shell orderFront:nil];
         return;
@@ -1240,10 +1247,12 @@ static BOOL fastSameMetaExtractSeq(NSData *prev, NSData *curr, long long *outSeq
 }
 - (void)scan:(NSTimer *)sender {
     double monoNow=CACurrentMediaTime();
-    if(clipRead>=0){
-        Surface *owner=windows[@(clipTarget)];
-        pollCopy(NSApp.active && owner.shell.keyWindow?owner.key:0);
+    unsigned focusedKey=0;
+    if(NSApp.active){
+        for(Surface *v in windows.allValues)
+            if(!v.popup && !v.subsurface && v.shell.keyWindow){focusedKey=v.key;break;}
     }
+    pollCopy(focusedKey);
     // Avoid a directory walk per refresh for an idle window. The timer
     // still polls the clipboard, retries partial frames and checks for
     // missed directory changes. Never assume notifications are available.
@@ -1407,6 +1416,15 @@ static BOOL fastSameMetaExtractSeq(NSData *prev, NSData *curr, long long *outSeq
             }else retry=YES;
         }
         for(NSNumber *k in gone) {
+            // Confirm the metadata file is actually absent (ENOENT) before
+            // tearing down the window. Concurrent atomic renameat() on Linux
+            // filesystems can transiently omit a live entry from readdir().
+            NSString *metaPath=[root stringByAppendingPathComponent:[NSString stringWithFormat:@"win-%@.json",k]];
+            struct stat st;
+            if(lstat(metaPath.fileSystemRepresentation,&st)==0 || errno!=ENOENT){
+                retry=YES;
+                continue;
+            }
             Surface *view=windows[k];
             [view invalidate];
             if(view.subsurface)[view removeFromSuperview];
@@ -1551,7 +1569,7 @@ static BOOL fastSameMetaExtractSeq(NSData *prev, NSData *curr, long long *outSeq
 }
 - (void)applicationDidResignActive:(NSNotification *)note {
     [self releasePointer];
-    endCopy();
+    resignCopy(0);
     for(NSNumber *k in [[windows.allKeys sortedArrayUsingSelector:@selector(compare:)] reverseObjectEnumerator]){
         Surface *v=windows[k];
         if(v.popup)input(k.unsignedIntValue,"close");
@@ -1576,7 +1594,7 @@ static BOOL fastSameMetaExtractSeq(NSData *prev, NSData *curr, long long *outSeq
 - (void)applicationWillTerminate:(NSNotification *)note {
     txAppStopPlayback();
     [self releasePointer];
-    (void)note;endCopy();[timer invalidate];[self stopWatching];
+    (void)note;endCopy();stopClipOutReader();[timer invalidate];[self stopWatching];
     for(Surface *v in windows.allValues)[v invalidate];
     if(!linuxExited){
         for(Surface *v in windows.allValues)if(!v.subsurface)input(v.key,"close");
@@ -1593,6 +1611,12 @@ int main(void) {
             return 64;
         }
         signal(SIGPIPE,SIG_IGN);
+        // Prevent macOS App Nap from throttling or suspending backgrounded
+        // portal apps (which otherwise starves Wayland DMA-BUF buffer releases).
+        id activity=[NSProcessInfo.processInfo beginActivityWithOptions:
+            NSActivityUserInitiatedAllowingIdleSystemSleep|NSActivityLatencyCritical
+            reason:@"Linux Wayland application portal"];
+        (void)activity;
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:sessionWindows ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
         Host *host=[Host new];NSApp.delegate=host;[NSApp run];NSApp.delegate=nil;
