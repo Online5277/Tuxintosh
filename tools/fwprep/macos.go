@@ -791,6 +791,7 @@ var macCoreAgents = map[string]bool{
 	"com.apple.controlcenter.PreloginSystemBannerRenderer":   true,
 	"com.apple.notificationcenterui":                         true,
 	"com.apple.notificationcenterui.agent":                   true,
+	"com.apple.chronod":                                      true, // WidgetKit gallery previews and desktop timelines
 	"com.apple.UserEventAgent-Aqua":                          true,
 	"com.apple.UserEventAgent-LoginWindow":                   true,
 	"com.apple.cfprefsd.xpc.agent":                           true,
@@ -856,7 +857,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.AppSSOAgent":                                 true,
 	"com.apple.CoreLocationAgent":                           true,
 	"com.apple.AirPlayUIAgent":                              true,
-	"com.apple.chronod":                                     true,
 	"com.apple.rapportd":                                    true,
 	"com.apple.audioaccessoryd":                             true,
 	"com.apple.routined":                                    true,
