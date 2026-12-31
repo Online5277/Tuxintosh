@@ -32,7 +32,8 @@ def check(exe, saved, override, expected):
                 "--scratch", work / "scratch", "--grab", work / "shot.png", "--grab-delay", "50"]
         if override is not None:
             args += ["--refresh", str(override)]
-        env = dict(os.environ, QT_QPA_PLATFORM="offscreen", XDG_CONFIG_HOME=str(work / "config"),
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_FORCE_STDERR_LOGGING="1",
+                   XDG_CONFIG_HOME=str(work / "config"),
                    XDG_CACHE_HOME=str(work / "cache"), XDG_DATA_HOME=str(work / "data"))
         with subprocess.Popen(args, cwd=work, env=env, stderr=subprocess.PIPE, text=True) as app:
             try:
@@ -51,6 +52,7 @@ def check(exe, saved, override, expected):
                                  + bytes([255, 64, 0, 255]) * 32 * 20)
                     _, log = app.communicate(timeout=5)
                     assert app.returncode == 0 and f"guest display refresh {hz} Hz" in log, log
+                    assert "Tuxintosh kernel failure:" not in log, log
                     assert (work / "shot.png").is_file()
                     assert config.read_text() == initial
             finally:

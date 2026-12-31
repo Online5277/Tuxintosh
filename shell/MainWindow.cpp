@@ -141,7 +141,7 @@ MainWindow::MainWindow(const Options& options) : options_(options) {
   });
   connect(&process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
     if (e == QProcess::FailedToStart) {
-      log(tr("shell: cannot start %1: %2").arg(options_.kernel, process_.errorString()));
+      kernelFailure(tr("cannot start %1: %2").arg(options_.kernel, process_.errorString()), 126);
       if (closing_) QTimer::singleShot(0, this, &QWidget::close);
     }
     updateState();
@@ -151,10 +151,24 @@ MainWindow::MainWindow(const Options& options) : options_(options) {
     // first process the exit status 'H' or 'R' then (kernel/bsd_misc.cpp, B_reboot).
     const bool shutDown = status == QProcess::NormalExit && code == 'H';
     const bool restart = status == QProcess::NormalExit && code == 'R';
-    log(status == QProcess::CrashExit ? tr("shell: the kernel ended on a signal")
-        : shutDown                    ? tr("shell: macOS shut down")
-        : restart                     ? tr("shell: macOS restarts")
-                                      : tr("shell: the kernel ended with status %1").arg(code));
+    // readyRead only handles complete lines. Preserve even a partial last diagnostic.
+    const QByteArray tail = process_.readAllStandardOutput();
+    if (!tail.isEmpty()) {
+      if (kernelLog_.isOpen()) kernelLog_.write(tail + '\n');
+      log(QString::fromLocal8Bit(tail).trimmed());
+    }
+    if (status == QProcess::CrashExit && requestedSignal_ && code == requestedSignal_) {
+      log(tr("shell: kernel stopped by host"));
+    } else if (status == QProcess::CrashExit) {
+      // On Unix QProcess returns the terminating signal number for CrashExit.
+      kernelFailure(tr("terminated by signal %1 (%2)").arg(code).arg(QString::fromLocal8Bit(strsignal(code))),
+                    128 + code);
+    } else if (!shutDown && !restart && (code || options_.shutdownOnClose)) {
+      kernelFailure(tr("unexpected exit status %1").arg(code), code ? code : 1);
+    } else {
+      log(shutDown ? tr("shell: macOS shut down") : restart ? tr("shell: macOS restarts")
+                                                            : tr("shell: the kernel ended with status %1").arg(code));
+    }
     link_->stop();
     clipboard_->stop();
     view_->clear();
@@ -240,11 +254,26 @@ MainWindow::~MainWindow() {
 
 void MainWindow::log(const QString& line) { log_->appendPlainText(line); }
 
+void MainWindow::kernelFailure(const QString& reason, int exitCode) {
+  const QString message = tr("Tuxintosh kernel failure: %1").arg(reason);
+  log(message);
+  fprintf(stderr, "%s\n", qPrintable(message));
+  if (kernelLog_.isOpen()) {
+    kernelLog_.write(message.toUtf8() + '\n');
+    kernelLog_.flush();
+  }
+  // Return control to the launcher and login recovery menu instead of leaving
+  // an empty fullscreen window. Keep the interactive debug window available.
+  if (options_.shutdownOnClose && !closing_)
+    QTimer::singleShot(0, this, [exitCode] { QCoreApplication::exit(exitCode); });
+}
+
 void MainWindow::startKernel() {
   if (closing_) return;
   if (process_.state() != QProcess::NotRunning) return;
+  requestedSignal_ = 0;
   if (!QFileInfo(options_.kernel).isExecutable()) {
-    log(tr("shell: no kernel at %1. Build the project, or give --kernel PATH.").arg(options_.kernel));
+    kernelFailure(tr("no executable at %1. Build the project, or give --kernel PATH.").arg(options_.kernel), 127);
     return;
   }
   // An installed session must never clear the scratch or kill the jobs of
@@ -262,7 +291,7 @@ void MainWindow::startKernel() {
   if (!options_.scratch.isEmpty()) {
     QDir scratch(options_.scratch);
     if (!scratch.removeRecursively() || !QDir().mkpath(options_.scratch)) {
-      log(tr("shell: cannot prepare the boot directory %1").arg(options_.scratch));
+      kernelFailure(tr("cannot prepare the boot directory %1").arg(options_.scratch), 1);
       return;
     }
     args << QStringLiteral("--scratch") << options_.scratch;
@@ -547,6 +576,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
   QTimer::singleShot(asked ? 20000 : 0, this, [this] {
     if (process_.state() == QProcess::NotRunning) return;
     qWarning() << "Tuxintosh waiting for guest launchd to exit, requesting termination of PID 1";
+    requestedSignal_ = SIGTERM;
     process_.terminate();
     QTimer::singleShot(30000, this, &MainWindow::checkShutdown);
   });
@@ -574,9 +604,9 @@ void MainWindow::stopKernel() {
   if (process_.state() == QProcess::NotRunning) return;
   // The group is the kernel's own (see the constructor): its pid is the group's id.
   const pid_t group = static_cast<pid_t>(process_.processId());
-  if (group > 1) ::kill(-group, SIGTERM);
+  if (group > 1 && ::kill(-group, SIGTERM) == 0) requestedSignal_ = SIGTERM;
   if (!process_.waitForFinished(2000)) {
-    if (group > 1) ::kill(-group, SIGKILL);
+    if (group > 1 && ::kill(-group, SIGKILL) == 0) requestedSignal_ = SIGKILL;
     process_.waitForFinished(2000);
   }
   killGuests();
