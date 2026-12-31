@@ -103,7 +103,7 @@ quint32 capturedUsage(const QKeyEvent* e) {
     0x5a, 0x5b, 0x62, 0x63, 0, 0, 0x64, 0x44, 0x45, 0,
     0, 0, 0, 0, 0, 0, 0x58, 0xe4, 0x54, 0x46,
     0xe6, 0, 0x4a, 0x52, 0x4b, 0x50, 0x4f, 0x4d, 0x51, 0x4e,
-    0x49, 0x4c, 0, 0x7f, 0x81, 0x80, 0, 0x67, 0, 0x48,
+    0x49, 0x4c, 0, 0, 0, 0, 0, 0x67, 0, 0x48,
     0, 0x85, 0, 0, 0, 0xe3, 0xe7, 0x65
   };
   if (e->nativeScanCode() >= 8 && QGuiApplication::platformName() == QStringLiteral("xcb")) {
@@ -112,6 +112,37 @@ quint32 capturedUsage(const QKeyEvent* e) {
     if (code >= 183 && code <= 194) return 0x68 + code - 183;
   }
   return hidUsage(e->key());
+}
+
+// USB HID Consumer Control (usage page 0x0c) for hardware media/volume keys so
+// macOS displays its native volume HUD and routes Play/Pause/Next/Prev to media apps.
+quint32 consumerUsage(const QKeyEvent* e) {
+  if (e->nativeScanCode() >= 8 && QGuiApplication::platformName() == QStringLiteral("xcb")) {
+    switch (e->nativeScanCode() - 8) {
+      case 113: return 0xe2;  // KEY_MUTE -> Mute
+      case 114: return 0xea;  // KEY_VOLUMEDOWN -> Volume Decrement
+      case 115: return 0xe9;  // KEY_VOLUMEUP -> Volume Increment
+      case 163: return 0xb5;  // KEY_NEXTSONG -> Scan Next Track
+      case 164:               // KEY_PLAYPAUSE
+      case 200:               // KEY_PLAYCD
+      case 201: return 0xcd;  // KEY_PAUSECD -> Play/Pause
+      case 165: return 0xb6;  // KEY_PREVIOUSSONG -> Scan Previous Track
+      case 166: return 0xb7;  // KEY_STOPCD -> Stop
+      default: break;
+    }
+  }
+  switch (e->key()) {
+    case Qt::Key_VolumeMute: return 0xe2;
+    case Qt::Key_VolumeDown: return 0xea;
+    case Qt::Key_VolumeUp: return 0xe9;
+    case Qt::Key_MediaTogglePlayPause:
+    case Qt::Key_MediaPlay:
+    case Qt::Key_MediaPause: return 0xcd;
+    case Qt::Key_MediaNext: return 0xb5;
+    case Qt::Key_MediaPrevious: return 0xb6;
+    case Qt::Key_MediaStop: return 0xb7;
+    default: return 0;
+  }
 }
 
 // Apple uses the number row, even when Shift has changed Qt's logical key
@@ -219,6 +250,7 @@ PanelView::PanelView(PanelLink* link, bool unpaced, QWidget* parent, PanelView* 
     else requestCapture();
   });
   setFocusPolicy(Qt::StrongFocus);
+  setAttribute(Qt::WA_InputMethodEnabled, false);
   setMouseTracking(true);
   setMinimumSize(320, 200);
   sampleTimer_.setTimerType(Qt::PreciseTimer);
@@ -596,6 +628,7 @@ void PanelView::pointer(QMouseEvent* e) {
 
 void PanelView::mousePressEvent(QMouseEvent* e) {
   setFocus();
+  if (!capture_.active() && link_->captureWanted()) requestCapture();
   pointer(e);
 }
 
@@ -733,7 +766,22 @@ void PanelView::key(QKeyEvent* e, bool down) {
     return;
   }
   if (e->isAutoRepeat()) return;  // the guest makes its own repeats
-  quint32 usage = capture_.active() ? capturedUsage(e) : hidUsage(key);
+  if (const quint32 cusage = consumerUsage(e)) {
+    superCandidate_ = 0;
+    if (down) {
+      if (consumerKeysDown_.contains(cusage)) link_->sendKey(0x0c, cusage, false);
+      consumerKeysDown_.insert(cusage);
+      link_->sendKey(0x0c, cusage, true);
+    } else if (consumerKeysDown_.remove(cusage)) {
+      link_->sendKey(0x0c, cusage, false);
+    }
+    e->accept();
+    return;
+  }
+  // Always prefer physical evdev scancodes on XCB even if the grab is
+  // momentarily inactive, so shifted punctuation and key-up tracking never desync.
+  quint32 usage = capturedUsage(e);
+  if (!usage) usage = hidUsage(key);
   const auto mods = down ? screenshotModifiers(e, keysDown_) : Qt::NoModifier;
   if (mods || screenshotKeys_ || (!down && !usage)) {
     if (const quint32 digit = screenshotDigit(e)) {
@@ -759,7 +807,11 @@ void PanelView::key(QKeyEvent* e, bool down) {
   if (down && (!usage || !keysDown_.contains(usage))) superCandidate_ = 0;
   if (!usage) return;
   if (down) {
-    if (keysDown_.contains(usage)) return;
+    if (keysDown_.contains(usage)) {
+      // A prior key-up was lost (e.g. XWayland focus transition). Release the
+      // stale state and still deliver this fresh press instead of dropping it.
+      link_->sendKey(7, usage, false);
+    }
     if (capture_.active() && (usage == 0xe3 || usage == 0xe7) &&
         keysDown_.isEmpty() && !pointerButtons_ && !f5Down_ && !f6Down_) {
       superCandidate_ = usage;
@@ -916,6 +968,8 @@ void PanelView::releaseInput() {
   if (notice_) notice_->hide();
   for (const quint32 usage : std::as_const(keysDown_)) link_->sendKey(7, usage, false);
   keysDown_.clear();
+  for (const quint32 usage : std::as_const(consumerKeysDown_)) link_->sendKey(0x0c, usage, false);
+  consumerKeysDown_.clear();
   screenshotKeys_ = 0;
   if (pointerButtons_) {
     if (relative || (peer_ && link_->supportsRelative())) link_->sendRelative(0, 0, 0);

@@ -238,7 +238,15 @@ pub fn ask_wake_slice() {
     if ASKED.with(|asked| asked.replace(true)) {
         return;
     }
-    let outcome = set_slice(WAKE_SLICE_NS, RESET_ON_FORK);
+    // Preserve negative process nice on child rvg-* worker threads: on Linux,
+    // SCHED_FLAG_RESET_ON_FORK resets negative nice values back to 0 on clone().
+    // Non-wake threads (compile, decode, lane, platform) already call keep_kernel_slice().
+    let flags = if read_slice().is_ok_and(|attr| attr.sched_nice < 0) {
+        0
+    } else {
+        RESET_ON_FORK
+    };
+    let outcome = set_slice(WAKE_SLICE_NS, flags);
     let thread = std::thread::current();
     let name = thread.name().unwrap_or("unnamed");
     log::debug!(

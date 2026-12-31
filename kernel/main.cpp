@@ -292,6 +292,7 @@ int main(int argc, char** argv) {
   if (darwin::g_macos_ssv) trap::init_document_tracking();  // Tuxintosh
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
+  iokit::g_enable_battery = battery_socket != nullptr;
   iokit::init();
   if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())
     logf("ikernel: battery link: no initial reading");

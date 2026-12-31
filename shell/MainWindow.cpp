@@ -252,7 +252,9 @@ MainWindow::~MainWindow() {
   stopKernel();
 }
 
-void MainWindow::log(const QString& line) { log_->appendPlainText(line); }
+void MainWindow::log(const QString& line) {
+  if (!options_.fullscreen) log_->appendPlainText(line);
+}
 
 void MainWindow::kernelFailure(const QString& reason, int exitCode) {
   const QString message = tr("Tuxintosh kernel failure: %1").arg(reason);

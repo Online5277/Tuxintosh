@@ -248,7 +248,8 @@ VKAPI_ATTR VkResult VKAPI_CALL createImage(VkDevice dev,const VkImageCreateInfo*
     auto d=device(dev);
     auto status=d->create_image(dev,info,alloc,out);
     if (status==VK_SUCCESS && d->parent.enabled && info->imageType==VK_IMAGE_TYPE_2D &&
-        info->extent.width>=16 && info->extent.depth==1 && info->mipLevels==1 &&
+        info->extent.width>=16 && info->extent.depth==1 &&
+        (info->mipLevels==1 || info->mipLevels==2) &&
         info->arrayLayers==1 && info->samples==VK_SAMPLE_COUNT_1_BIT &&
         (info->usage&VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
         std::lock_guard hold(d->mutex);

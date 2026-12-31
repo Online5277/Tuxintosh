@@ -12,12 +12,12 @@ static int usage(int status) {
   fprintf(status ? stderr : stdout,
           "Usage: gpu-host [-v] [--trace] [--trace-draws] [--trace-pipelines]\n"
           "                [--no-batch] [--no-private-blocks] [--surface-ram MiB] SOCKET\n"
-          "Use a private path or @name for a Linux abstract socket. Default RAM 1024 MiB.\n");
+          "Use a private path or @name for a Linux abstract socket. Default RAM 4096 MiB.\n");
   return status;
 }
 
 int main(int argc, char** argv) {
-  uint64_t surface_ram_mib = 1024;
+  uint64_t surface_ram_mib = 4096;
   int arg = 1;
   for (; arg < argc && argv[arg][0] == '-'; ++arg) {
     const char* flag = argv[arg];

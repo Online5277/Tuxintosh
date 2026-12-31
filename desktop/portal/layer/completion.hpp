@@ -24,6 +24,7 @@ struct Import {
     PFN_vkDestroyBuffer destroy{};
     PFN_vkDestroyImage destroyImage{};
     PFN_vkFreeMemory freeMem{};
+    uint32_t app{};
     int lease=-1;
     Request done{};
     // A duplicated dma-buf descriptor pins the exact open file description

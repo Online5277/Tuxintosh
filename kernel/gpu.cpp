@@ -104,8 +104,8 @@ bool g_native_h264 = false;
 bool g_native_opengl = false;
 bool g_glass = false;  // Tuxintosh: requested Intel display pipe.
 // The programs that find no accelerator (--gpu-not), set before the first fork.
-constexpr int kMaxKept = 16;
-char g_kept[kMaxKept][64];
+constexpr int kMaxKept = 32;
+char g_kept[kMaxKept][128];
 int g_nkept = 0;
 Record g_record;
 std::vector<uint8_t> g_info;  // the device info, then the video caps
@@ -121,6 +121,92 @@ constexpr uint32_t kDeviceInfoVersion = 3;
 constexpr size_t kDeviceInfoRowAlignmentAt = 0x454;
 // From the device info, at adopt (before the first fork).
 uint32_t g_surface_rows = kSurfaceRowsLeast;
+VideoCapsSummary g_video_caps;
+
+// RgfxVideoCaps (reims_graphics_wire.h), immediately after RgfxDeviceInfo in g_info.
+constexpr uint32_t kVideoCapsVersion = 1;
+constexpr uint32_t kVideoCapsCodecs = 16;
+constexpr uint32_t kVideoCodecH264 = 1;
+constexpr uint32_t kVideoCodecHevc = 2;
+constexpr uint32_t kVideoDecode = 1;
+constexpr uint32_t kVideoEncode = 2;
+constexpr uint32_t kVideoHevcMain = 1u << 0;
+constexpr uint32_t kVideoHevcMain10 = 1u << 1;
+constexpr uint32_t kVideoFormatNv12 = 1u << 0;
+constexpr uint32_t kVideoFormatP010 = 1u << 1;
+constexpr uint32_t kVideoRateCqpBit = 1u << 1;
+constexpr uint32_t kVideoEncodeCapInPlace = 1u << 0;
+
+struct WireVideoCodecCaps {
+  uint32_t codec, direction, profiles, max_level;
+  uint32_t min_size[2], max_size[2];
+  uint32_t max_dpb_pictures, max_references, formats, bitstream_alignment;
+};
+static_assert(sizeof(WireVideoCodecCaps) == 48);
+
+struct WireVideoOutputLayout {
+  uint32_t granularity[2], alignment, reserved_0c;
+};
+static_assert(sizeof(WireVideoOutputLayout) == 16);
+
+struct WireVideoEncodeCaps {
+  uint32_t rate_controls, max_b_frames, flags, reserved_0c;
+};
+static_assert(sizeof(WireVideoEncodeCaps) == 16);
+
+struct WireVideoDecodeCaps {
+  uint32_t min_tile_width, reserved_04, reserved_08, reserved_0c;
+};
+static_assert(sizeof(WireVideoDecodeCaps) == 16);
+
+struct WireVideoCaps {
+  uint32_t version, codec_count;
+  WireVideoCodecCaps codecs[kVideoCapsCodecs];
+  uint32_t flags, reserved_30c;
+  WireVideoOutputLayout layouts[kVideoCapsCodecs];
+  WireVideoEncodeCaps encode[kVideoCapsCodecs];
+  WireVideoDecodeCaps decode[kVideoCapsCodecs];
+};
+static_assert(sizeof(WireVideoCaps) == 0x610);
+
+VideoCapsSummary video_caps_of(const std::vector<uint8_t>& info, uint32_t info_size,
+                               uint32_t caps_size) {
+  VideoCapsSummary out{};
+  if (caps_size < sizeof(WireVideoCaps) || info.size() < static_cast<size_t>(info_size) + sizeof(WireVideoCaps))
+    return out;
+  WireVideoCaps caps{};
+  memcpy(&caps, info.data() + info_size, sizeof caps);
+  if (caps.version < kVideoCapsVersion) return out;
+  const uint32_t n = std::min(caps.codec_count, kVideoCapsCodecs);
+  for (uint32_t i = 0; i < n; ++i) {
+    const WireVideoCodecCaps& c = caps.codecs[i];
+    if (c.direction == kVideoDecode && c.profiles != 0 &&
+        (c.codec == kVideoCodecH264 || c.codec == kVideoCodecHevc)) {
+      out.decodes_video = true;
+    }
+    if (c.codec == kVideoCodecH264 && c.direction == kVideoEncode && c.profiles != 0 &&
+        caps.encode[i].rate_controls != 0) {
+      out.encodes_h264 = true;
+    }
+    if (c.codec == kVideoCodecHevc && c.direction == kVideoDecode && out.hevc_decode_profile_count == 0) {
+      if (c.profiles & kVideoHevcMain) out.hevc_decode_profiles[out.hevc_decode_profile_count++] = 1;
+      if (c.profiles & kVideoHevcMain10) out.hevc_decode_profiles[out.hevc_decode_profile_count++] = 2;
+      if (c.profiles & kVideoHevcMain) out.hevc_decode_profiles[out.hevc_decode_profile_count++] = 3;
+      if (out.hevc_decode_profile_count > 0) out.hevc_decode_max_level = c.max_level;
+    }
+    if (c.codec == kVideoCodecHevc && c.direction == kVideoEncode && out.hevc_encode_max_level == 0) {
+      const uint32_t want_profiles = kVideoHevcMain | kVideoHevcMain10;
+      const uint32_t want_formats = kVideoFormatNv12 | kVideoFormatP010;
+      if ((c.profiles & want_profiles) == want_profiles &&
+          (c.formats & want_formats) == want_formats &&
+          (caps.encode[i].rate_controls & kVideoRateCqpBit) &&
+          (caps.encode[i].flags & kVideoEncodeCapInPlace)) {
+        out.hevc_encode_max_level = c.max_level;
+      }
+    }
+  }
+  return out;
+}
 
 // The alignment the device info asks IOSurface for, as the guest kext reads it.
 uint32_t row_alignment_of(const std::vector<uint8_t>& info, uint32_t info_size) {
@@ -193,9 +279,14 @@ bool adopt(const char* from, const std::vector<uint8_t>& bytes, bool live = fals
   g_info.assign(bytes.begin() + sizeof r, bytes.end());
   g_present = true;
   g_surface_rows = row_alignment_of(g_info, r.device_info_size);
+  g_video_caps = video_caps_of(g_info, r.device_info_size, r.video_caps_size);
   if (g_surface_rows > kSurfaceRowsLeast)
     logf("ikernel: IOSurface aligns the bytes per row and plane offsets it works out to %u, as the "
          "GPU's host takes linear images in place", g_surface_rows);
+  if (g_video_caps.decodes_video)
+    logf("ikernel: hardware video ready for AppleGVA (hevc_dec_profiles=%u, h264_enc=%d, hevc_enc_lvl=%u)",
+         g_video_caps.hevc_decode_profile_count, int(g_video_caps.encodes_h264),
+         g_video_caps.hevc_encode_max_level);
   return true;
 }
 
@@ -672,7 +763,16 @@ bool kept_from(const char* program) {
 
 bool kept_from_here() {
   const char* base = strrchr(g_exe_path, '/');
-  return kept_from(base ? base + 1 : g_exe_path);
+  const char* name = base ? base + 1 : g_exe_path;
+  for (int i = 0; i < g_nkept; ++i) {
+    const size_t len = strlen(g_kept[i]);
+    if (len > 1 && g_kept[i][0] == '/' && g_kept[i][len - 1] == '/') {
+      if (strncmp(g_exe_path, g_kept[i], len) == 0) return true;
+    } else if (strcmp(g_kept[i], name) == 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 int32_t open(uint32_t type) {
@@ -843,7 +943,8 @@ int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in
       }
       if (slot < 0) return kIOReturnNoResources;
       g_slot = slot;
-      g_window = vm::allocate(g_record.region_size);
+      const uint64_t hint = g_record.region_size > (2ull << 30) ? vm::kHeapRangeHi : vm::kAllocHint;
+      g_window = vm::allocate(g_record.region_size, hint);
       if (!g_window) {
         give_back();
         return kIOReturnNoMemory;
@@ -1165,5 +1266,7 @@ bool surface_gone(uint32_t id) { return any_call(gpulink::kSurfaceGone, {id}, 35
 // Tuxintosh: the host only queries ownership. A missed response leaves the
 // slot quarantined, so a later allocator can safely ask again.
 bool surface_retired(uint32_t id) { return any_call(gpulink::kSurfaceGone, {id, 1}, 2) == 0; }
+
+VideoCapsSummary video_caps() { return g_video_caps; }
 
 }  // namespace idroid::gpu

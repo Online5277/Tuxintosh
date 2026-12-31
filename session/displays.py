@@ -89,12 +89,27 @@ def select_outputs(rows, primary=None, secondary=None, single=False):
     return first, second
 
 
+def vrr_target_rate(hz):
+    """Cap high-refresh VRR outputs slightly below panel max so frames stay
+    inside the VRR window. Default headroom is 5 Hz (165 -> 160); set
+    TUX_VRR_HEADROOM=0 to keep the panel's maximum rate."""
+    if hz < 120:
+        return hz
+    raw = os.environ.get("TUX_VRR_HEADROOM", "5").strip()
+    try:
+        headroom = max(0, min(20, int(raw)))
+    except ValueError:
+        headroom = 5
+    return max(60, hz - headroom)
+
+
 def arguments(screens):
     if not screens:
         return ["--size", "1920x1080", "--rate", "60"]
     first = screens[0]
+    rate = vrr_target_rate(min(s.hz for s in screens))
     args = ["--primary", first.name, "--size", f"{first.width}x{first.height}",
-            "--rate", str(min(s.hz for s in screens))]
+            "--rate", str(rate)]
     if len(screens) == 2:
         args.extend(["--secondary", screens[1].name])
     return args

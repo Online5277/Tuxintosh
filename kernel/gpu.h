@@ -129,4 +129,17 @@ bool surface_retired(uint32_t id);
 // first fork, and so the same in every process.
 uint32_t surface_row_alignment();
 
+// Hardware video codec capabilities reported by the host (RgfxVideoCaps), published on
+// RgfxAccelerator in kernel/iokit.cpp so x86-64 AppleGVA / VideoToolbox loads reims-graphics'
+// AVD_CreateAVDAccelerator driver instead of reporting no H.264/HEVC decoder.
+struct VideoCapsSummary {
+  bool decodes_video = false;
+  bool encodes_h264 = false;
+  uint32_t hevc_decode_profiles[3] = {};
+  uint32_t hevc_decode_profile_count = 0;
+  uint32_t hevc_decode_max_level = 0;
+  uint32_t hevc_encode_max_level = 0;
+};
+VideoCapsSummary video_caps();
+
 }  // namespace idroid::gpu

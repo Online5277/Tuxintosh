@@ -40,6 +40,29 @@ constexpr uint64_t address_features(uint64_t offered, bool enable) {
                                                      : RGFX_FEATURE_MANAGED_AT_OFFSET);
 }""",
     (396, 416): "class Host {\n public:\n  bool start(uint64_t surface_ram_bytes) {",
+    (422, 436): """      // Seal surface RAM against shrink/grow so Linux /dev/udmabuf can import
+      // IOSurfaces zero-copy in place on AMD RADV (eliminating staged downloads).
+      ram_fd_ = static_cast<int>(syscall(SYS_memfd_create, "idroid-surfaces",
+                                         MFD_CLOEXEC | MFD_ALLOW_SEALING));
+      void* at = MAP_FAILED;
+      if (ram_fd_ >= 0 && ftruncate(ram_fd_, static_cast<off_t>(surface_ram_bytes)) == 0) {
+        (void)fcntl(ram_fd_, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW);
+        at = mmap(nullptr, surface_ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, ram_fd_, 0);
+      }
+      if (at == MAP_FAILED) {
+        say("no surface RAM of %llu MiB (%s): surfaces are copied", (unsigned long long)(surface_ram_bytes >> 20),
+            strerror(errno));
+        if (ram_fd_ >= 0) close(ram_fd_);
+        ram_fd_ = -1;
+      } else {
+#ifdef MADV_HUGEPAGE
+        madvise(at, surface_ram_bytes, MADV_HUGEPAGE);
+#endif
+        ram_size_ = surface_ram_bytes;
+        ram_range.physical_address = kSurfaceRamBase;
+        ram_range.physical_length = surface_ram_bytes;
+        ram_range.host_address = at;
+      }""",
     (445, 454): "    config.guest_arch = RVG_GUEST_ARCH_X86_64;",
     (456, 456): "    RvgStatus status = rvg_graphics_device_create_socket(&config, &device_);",
     (455, 455): """    const RvgMemoryRangeFile surface_file{ram_fd_, 0, 0};
@@ -199,6 +222,21 @@ constexpr uint64_t address_features(uint64_t offered, bool enable) {
         return kIOReturnSuccess;
       }
       case kRgfxAccelMethodResourceIds: {""",
+    (1882, 1882): """              uint64_t free_bytes = 0, max_free = 0, ctx_bytes = 0;
+              size_t ctx_blocks = 0;
+              for (const auto& [off, len] : free_) {
+                free_bytes += len;
+                if (len > max_free) max_free = len;
+              }
+              {
+                std::lock_guard<std::mutex> hold(lock_);
+                ctx_blocks = c.blocks.size();
+                for (const auto& [off, len] : c.blocks) ctx_bytes += len;
+              }
+              say("context %u: no room for a block of %llu bytes (free %llu MiB across %zu spans, max %llu MiB, ctx %zu blocks = %llu MiB)",
+                  c.context, (unsigned long long)bytes, (unsigned long long)(free_bytes >> 20),
+                  free_.size(), (unsigned long long)(max_free >> 20), ctx_blocks,
+                  (unsigned long long)(ctx_bytes >> 20));""",
     (1931, 1938): "        post(bytes_of(release), RGFX_EVT_COMPLETE, &reply);",
     (1991, 1992): "",
     (2032, 2032): "        if (span_count > 0) {",
@@ -240,23 +278,88 @@ constexpr uint64_t address_features(uint64_t offered, bool enable) {
           }
         }""",
     (2300, 2300): "          uint64_t at = 0;",
+    # Apfelkern: advance q.completed and wake queue_waiters_ on guest SurfaceRetire
+    # so Wake::Unarmed / Wake::ReArmed completions never stall surface_lock().
+    (2401, 2408): """      case kRgfxAccelMethodSurfaceRetire: {
+        if (n_in != 2) return kIOReturnBadArgument;
+        {
+          std::lock_guard<std::mutex> hold(surface_lock_);
+          surface_writes_.retire(in[0], in[1]);
+          // Keep current lifetime/disconnect progress wakes separate from writer targeting.
+          if (surface_retire_waiters_) surface_changed_.notify_all();
+        }
+        {
+          std::lock_guard<std::mutex> queues(lock_);
+          const uint64_t context = in[0] >> RGFX_CONTEXT_OBJ_ID_SHIFT;
+          for (auto& [id, cl] : clients_) {
+            if (cl->context != context) continue;
+            for (Queue& q : cl->queues) {
+              if (q.create.obj_id != in[0]) continue;
+              if (in[1] > q.completed) {
+                q.completed = in[1];
+                queue_waiters_.completed(q.create.obj_id, q.completed);
+              }
+              break;
+            }
+            break;
+          }
+        }
+        return kIOReturnSuccess;
+      }""",
+    # Apfelkern: poll the live completion ring in still_runs() so completions
+    # that did not raise an IRQ (Wake::Unarmed / Wake::ReArmed) are observed immediately.
+    (3026, 3035): """  bool still_runs(uint64_t queue, uint64_t seqno) {
+    // QueueCreate admits only IDs in the owning context's range.
+    const uint64_t context = queue >> RGFX_CONTEXT_OBJ_ID_SHIFT;
+    for (auto& [id, c] : clients_) {
+      if (c->context != context) continue;
+      for (Queue& q : c->queues) {
+        if (q.create.obj_id != queue) continue;
+        if (q.completed < seqno) {
+          volatile uint8_t* complete = region_ + q.create.complete_offset;
+          const uint64_t producer = load64(complete + kProducer);
+          if (producer != q.last_producer) {
+            std::vector<std::string> deferred;
+            const bool moved = note_completed(*c, q, complete, producer, &deferred);
+            q.last_producer = producer;
+            if (moved) queue_waiters_.completed(q.create.obj_id, q.completed);
+            if (producer != load64(complete + kConsumer)) {
+              c->wakes++;
+              c->wakes_changed.notify_all();
+            }
+          }
+        }
+        return q.completed < seqno;
+      }
+    }
+    return false;
+  }""",
     (3252, 3257): "    post(bytes_of(release), RGFX_EVT_COMPLETE, &reply);",
-    (3332, 3332): """  struct PanelCopy {
+    (3332, 3333): """  struct PanelCopy {
     uint32_t slot;
     int32_t fd = -1;
     uint64_t size = 0, offset = 0, serial = 0;
   };
-  int32_t surface_lock(int fd, uint32_t surface, bool read_only, bool scanout, PanelCopy* panel = nullptr) {""",
+  int32_t surface_lock(int fd, uint32_t surface, bool read_only, bool scanout, PanelCopy* panel = nullptr) {
+    const auto sl_t0 = scanout ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    std::unique_lock<std::mutex> hold(surface_lock_);""",
     (3363, 3363): """    const uint64_t cpu_generation = b.cpu_gen;
     // Exporting to the display does not bring CPU pages up to date.
     // Keep the dirty bit for captures, CPU clients and panel fallback.
     if (!panel) b.written = false;""",
+    (3364, 3364): """    hold.unlock();
+    const auto sl_t1 = scanout ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};""",
     (3378, 3381): """          // Tuxintosh: do not download or retire incomplete scanout writes.
           if (scanout) result = kIOReturnTimeout;
           else if (++surface_waits_out_ <= 8)
             say("surface %u: a CPU lock goes on with a command buffer that writes it not complete after 5 s",
                 surface);
           break;""",
+    (3383, 3383): """        auto wait_cap = std::min(deadline, next_qcheck);
+        if (scanout) wait_cap = std::min(wait_cap, now + std::chrono::milliseconds(1));
+        queue_waiters_.wait_until(queues, pending->first, pending->second, wait_cap);""",
+    (3392, 3392): """    }
+    const auto sl_t2 = scanout ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};""",
     (3393, 3393): """    if (panel && written && result == kIOReturnSuccess) {
       const auto status = rvg_graphics_device_copy_panel(device_, surface, offset, cpu_generation,
               1920, 1080, panel->slot, &panel->fd, &panel->size,
@@ -276,12 +379,28 @@ constexpr uint64_t address_features(uint64_t offered, bool enable) {
         if (now.cpu_gen != cpu_generation) result = kIOReturnUnsupported;
       } else if (result == kIOReturnSuccess) {""",
     (3415, 3415): """    } else if (panel) result = kIOReturnUnsupported;""",
-    (3399, 3400): """      // Tuxintosh: preserve the dirty bit so the next frame retries the download.
+    (3399, 3401): """      // Tuxintosh: preserve the dirty bit so the next frame retries the download.
       if (result == kIOReturnSuccess && status_of(reply) != RGFX_STATUS_OK) {
         if (scanout) result = kIOReturnInternalError;
         if (++surface_downloads_refused_ <= 8)
           say("surface %u: the device's copy was not written to its pages (status %u)", surface, status_of(reply));
-      }""",
+      }
+    }
+    if (scanout) {
+      const auto sl_t3 = std::chrono::steady_clock::now();
+      const auto total_us = std::chrono::duration_cast<std::chrono::microseconds>(sl_t3 - sl_t0).count();
+      if (total_us >= 25000) {
+        static std::atomic<uint32_t> slow_scanouts{0};
+        if (slow_scanouts.fetch_add(1, std::memory_order_relaxed) < 32) {
+          const auto sync_us = std::chrono::duration_cast<std::chrono::microseconds>(sl_t1 - sl_t0).count();
+          const auto wait_us = std::chrono::duration_cast<std::chrono::microseconds>(sl_t2 - sl_t1).count();
+          const auto dl_us = std::chrono::duration_cast<std::chrono::microseconds>(sl_t3 - sl_t2).count();
+          say("slow scanout surface %u: total %.2f ms (sync %.2f, wait %.2f, dl %.2f, writes %zu, res %#x)",
+              surface, total_us / 1e3, sync_us / 1e3, wait_us / 1e3, dl_us / 1e3,
+              writes.size(), static_cast<unsigned>(result));
+        }
+      }
+    }""",
     (3920, 3920): """  uint32_t surfaces_refused_ = 0, surface_waits_out_ = 0;
   std::atomic<uint32_t> surface_downloads_refused_{0};""",
     (3614, 3795): "", (3922, 3941): "", (3944, 3945): "",

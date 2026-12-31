@@ -57,11 +57,14 @@ class Cases(unittest.TestCase):
                          ["--primary", "DP-2", "--size", "1920x1080", "--rate", "60",
                           "--secondary", "HDMI-A-1"])
         self.assertEqual(displays.arguments(screens[:1])[-1], "75")
-        for w, h, hz, expected in ((1920, 1200, 164.87, 165), (3840, 2160, 144, 144),
-                                   (2560, 1440, 179.95, 180),
-                                   (1280, 720, 360, 300)):
+        for w, h, hz, expected in ((1920, 1200, 164.87, 160), (3840, 2160, 144, 139),
+                                   (2560, 1440, 179.95, 175),
+                                   (1280, 720, 360, 295)):
             s = displays.screen(monitor("eDP-1", width=w, height=h, refreshRate=hz))
             self.assertEqual(displays.arguments([s])[-3:], [f"{w}x{h}", "--rate", str(expected)])
+        with patch.dict(displays.os.environ, {"TUX_VRR_HEADROOM": "0"}):
+            s = displays.screen(monitor("eDP-1", width=1920, height=1200, refreshRate=164.87))
+            self.assertEqual(displays.arguments([s])[-3:], ["1920x1200", "--rate", "165"])
 
     def test_private_mouse_preferences(self):
         settings = self.base / "kcminputrc"
@@ -109,6 +112,8 @@ class Cases(unittest.TestCase):
             lua = displays.render(selected)
             self.assertIn('output="HDMI-A-1", mode="preferred", position="0x0"', lua)
             self.assertIn('output="DP-2", mode="preferred", position="1920x0"', lua)
+            self.assertIn('vrr=1', lua)
+            self.assertIn('direct_scanout=1', lua)
         for options in (dict(primary="DP-7"), dict(secondary="eDP-1"), dict(single=True)):
             self.assertEqual(len(displays.select_outputs(self.rows, **options)), 1)
 
@@ -213,6 +218,20 @@ class Cases(unittest.TestCase):
         self.assertEqual(layout.launch_args(False), displays.arguments(()))
         layout.ctl = Mock(side_effect=[one, one, None])
         self.assertEqual(layout.launch_args(False), displays.arguments(displays.select_outputs(self.rows[:1])))
+
+    @patch.object(displays.time, "sleep")
+    @patch.object(displays.subprocess, "check_output")
+    def test_single_output_waits_for_highrr_reload(self, ctl, sleep):
+        layout = displays.Layout(self.base, Mock(), {"single": True})
+        layout.env = dict(TUX_PRIVATE_BUS="1", XDG_SESSION_DESKTOP="Tuxintosh",
+                          WAYLAND_DISPLAY="wayland-test", HYPRLAND_INSTANCE_SIGNATURE="private_1234")
+        low = json.dumps([monitor("eDP-2", width=1920, height=1200, refreshRate=60.0,
+                                  availableModes=["1920x1200@60.00Hz", "1920x1200@165.00Hz"])])
+        high = json.dumps([monitor("eDP-2", width=1920, height=1200, refreshRate=165.0,
+                                   availableModes=["1920x1200@60.00Hz", "1920x1200@165.00Hz"])])
+        ctl.side_effect = [low, low, "ok", high, high]
+        self.assertEqual(layout.launch_args(False),
+                         ["--primary", "eDP-2", "--size", "1920x1200", "--rate", "160"])
 
     def test_user_install_recovery_update_and_remove(self):
         root, old, dest = self.build("Current build"), self.build("Older build"), self.base / "local"

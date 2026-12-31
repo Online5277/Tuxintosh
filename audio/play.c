@@ -27,17 +27,18 @@ static void play(int fd) {
   // The Intel HAL uses native float32. Keep compatibility with earlier PCM16 builds.
   const uint32_t frame = 2 * format[3] / 8;
   const pa_sample_spec spec = {format[3] == 32 ? PA_SAMPLE_FLOAT32LE : PA_SAMPLE_S16LE, 48000, 2};
-  // 50 ms target buffer. Prebuffer just one frame so short UI sounds play.
-  const pa_buffer_attr attr = {4800 * frame, 2400 * frame, frame, 240 * frame, UINT32_MAX};
+  // 80 ms target buffer with 20 ms prebuffer and 15 ms minreq: absorbs brief
+  // window-transition / GPU scheduling bursts without audible underrun clicks.
+  const pa_buffer_attr attr = {9600 * frame, 3840 * frame, 960 * frame, 720 * frame, UINT32_MAX};
   pa_simple* stream = NULL;
-  unsigned char pcm[4096];
+  unsigned char pcm[16384];
   size_t tail = 0;
   struct pollfd p = {fd, POLLIN, 0};
   int err = 0;
   fprintf(stderr, "Tuxintosh audio connected (48 kHz, stereo, %s)\n",
           format[3] == 32 ? "float32" : "PCM16");
   for (;;) {
-    int n = poll(&p, 1, stream ? 2000 : -1);
+    int n = poll(&p, 1, stream ? 5000 : -1);
     if (n < 0 && errno == EINTR) continue;
     if (n < 0) break;
     if (!n) {

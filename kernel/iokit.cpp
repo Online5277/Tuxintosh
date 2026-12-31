@@ -21,6 +21,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -33,6 +34,7 @@
 #include "commpage.h"
 #include "gpu.h"
 #include "gl_drawable.h"
+#include "h264_caps.h"
 #include "h264_registry.h"
 #include "hostlink.h"
 #include "iosurface.h"
@@ -54,6 +56,7 @@ uint32_t g_panel_width = 0;
 uint32_t g_panel_height = 0;
 uint32_t g_panel_ppi = 0;
 int g_touch_rotate = 0;
+bool g_enable_battery = false;
 
 namespace {
 std::atomic<bool>* g_panel_on;
@@ -550,6 +553,15 @@ void add_virtual_services() {
     v.s = s;
     return v;
   };
+  auto num = [](uint64_t x, uint32_t bits = 64) {
+    Value v;
+    v.t = Value::kNumber;
+    v.num = x;
+    v.bits = bits;
+    return v;
+  };
+  constexpr uint64_t kVideoRendererID = 0x1020004ull;
+  const gpu::VideoCapsSummary vc = intel ? gpu::video_caps() : gpu::VideoCapsSummary{};
   Node n;
   n.name = n.cls = "RgfxAccelerator";
   n.chain = {"RgfxAccelerator", "IOGPU", gpu::kServiceClass, "IOGraphicsAccelerator2",
@@ -570,8 +582,81 @@ void add_virtual_services() {
       n.props.dict.emplace_back("IOGLBundleName", str("AppleMetalOpenGLRenderer"));
     n.props.dict.emplace_back("CFBundleIdentifier", str("ai.aneesiqbal.ReimsGraphics"));
     if (gpu::native_h264()) tuxintosh::h264::publish(n.props, str);
+    if (vc.decodes_video && tuxintosh::h264::requested(std::getenv("TUX_NATIVE_H264"))) {
+      // Match reims-vgpu's RgfxAccelerator::publishVideoCodecs() so AppleGVA /
+      // VideoToolbox loads /Library/GPUBundles/reims-graphics.bundle's
+      // AVD_CreateAVDAccelerator for hardware H.264/HEVC decode & encode.
+      auto add_prop = [&](const char* key, Value value) {
+        for (const auto& item : n.props.dict)
+          if (item.first == key) return;
+        n.props.dict.emplace_back(key, std::move(value));
+      };
+      add_prop("IODVDBundleName", str("reims-graphics"));
+      add_prop("IOGVACodec", str("RgfxVideo"));
+      add_prop("IOVARendererID", num(kVideoRendererID, 64));
+      if (vc.encodes_h264) {
+        Value h264;
+        h264.t = Value::kDict;
+        h264.dict = {{"VTRating", num(350, 32)}, {"VTQualityRating", num(50, 32)}};
+        add_prop("IOGVAH264EncodeCapabilities", std::move(h264));
+      }
+      if (vc.hevc_decode_profile_count > 0) {
+        Value profiles;
+        profiles.t = Value::kArray;
+        Value details;
+        details.t = Value::kDict;
+        Value profile_detail;
+        profile_detail.t = Value::kDict;
+        profile_detail.dict = {{"VTMaxDecodeLevel", num(vc.hevc_decode_max_level, 32)}};
+        for (uint32_t i = 0; i < vc.hevc_decode_profile_count; ++i) {
+          profiles.arr.push_back(num(vc.hevc_decode_profiles[i], 32));
+          details.dict.emplace_back(std::to_string(vc.hevc_decode_profiles[i]), profile_detail);
+        }
+        Value caps;
+        caps.t = Value::kDict;
+        caps.dict = {{"VTSupportedProfileArray", std::move(profiles)},
+                     {"VTPerProfileDetails", std::move(details)}};
+        add_prop("IOGVAHEVCDecode", str("1"));
+        add_prop("IOGVAHEVCDecodeCapabilities", std::move(caps));
+      }
+    }
   }
+  const int rgfx_index = static_cast<int>(g_nodes.size());
   publish(std::move(n));
+  if (intel && vc.decodes_video && vc.hevc_encode_max_level > 0) {
+    // Match RgfxAccelerator::publishHevcEncoder(): plain IOService child nub
+    // named IntelAccelerator for AppleGVAHEVCEncoder without affecting Metal.
+    Node hevc_nub;
+    hevc_nub.name = "IntelAccelerator";
+    hevc_nub.cls = "IOService";
+    hevc_nub.chain = {"IOService", "IORegistryEntry", "OSObject"};
+    hevc_nub.id = ++top;
+    hevc_nub.planes = 1;
+    hevc_nub.parent = rgfx_index;
+    hevc_nub.props.t = Value::kDict;
+    Value profiles;
+    profiles.t = Value::kArray;
+    profiles.arr.push_back(num(1, 32));
+    profiles.arr.push_back(num(2, 32));
+    Value detail;
+    detail.t = Value::kDict;
+    detail.dict = {{"VTMaxEncodeLevel", num(vc.hevc_encode_max_level, 32)}};
+    Value details;
+    details.t = Value::kDict;
+    details.dict = {{"1", detail}, {"2", detail}};
+    Value caps;
+    caps.t = Value::kDict;
+    caps.dict = {{"VTSupportedProfileArray", std::move(profiles)},
+                 {"VTPerProfileDetails", std::move(details)},
+                 {"VTRating", num(350, 32)},
+                 {"VTQualityRating", num(50, 32)}};
+    hevc_nub.props.dict = {{"IOGVACodec", str("Gen9")},
+                           {"IOGVAHEVCEncode", str("2")},
+                           {"IOVARendererID", num(kVideoRendererID, 64)},
+                           {"IOGVAHEVCEncodeCapabilities", std::move(caps)}};
+    g_nodes[rgfx_index].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(hevc_nub));
+  }
 }
 
 bool conforms(const Node& n, const std::string& cls);
@@ -755,6 +840,86 @@ void add_credential_manager() {
 }
 
 mac_context::Table* contexts;
+
+void add_battery() {
+  int parent = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (conforms(g_nodes[i], "IOPMPowerSource")) {
+      g_battery = static_cast<int>(i);
+      return;
+    }
+    if (parent < 0 && g_nodes[i].cls == "IOResources") parent = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  if (parent < 0) return;
+  auto str = [](const char* s) {
+    Value v;
+    v.t = Value::kString;
+    v.s = s;
+    return v;
+  };
+  auto flag = [](bool b) {
+    Value v;
+    v.t = Value::kBool;
+    v.b = b;
+    return v;
+  };
+  auto num = [](uint64_t n) {
+    Value v;
+    v.t = Value::kNumber;
+    v.num = n;
+    v.bits = 64;
+    return v;
+  };
+  Value bdata;
+  bdata.t = Value::kDict;
+  bdata.dict = {
+      {"DesignCapacity", num(5000)},
+      {"NominalChargeCapacity", num(5000)},
+      {"FullAvailableCapacity", num(5000)},
+      {"AppleRawMaxCapacity", num(5000)},
+      {"AppleRawCurrentCapacity", num(0)},
+      {"StateOfCharge", num(0)},
+      {"Voltage", num(0)},
+      {"CycleCount", num(0)},
+  };
+  Node n;
+  n.name = n.cls = "AppleSmartBattery";
+  n.chain = {"AppleSmartBattery", "IOPMPowerSource", "IOService", "IORegistryEntry", "OSObject"};
+  n.id = top + 1;
+  n.planes = 1;
+  n.props.t = Value::kDict;
+  n.props.dict = {
+      {"IOClass", str("AppleSmartBattery")},
+      {"IOProviderClass", str("IOResources")},
+      {"IOUserClientClass", str("AppleSmartBatteryManagerUserClient")},
+      {"BatteryInstalled", flag(false)},
+      {"ExternalConnected", flag(false)},
+      {"AppleRawExternalConnected", flag(false)},
+      {"ExternalChargeCapable", flag(false)},
+      {"IsCharging", flag(false)},
+      {"FullyCharged", flag(false)},
+      {"AtCriticalLevel", flag(false)},
+      {"CurrentCapacity", num(0)},
+      {"MaxCapacity", num(100)},
+      {"AppleRawCurrentCapacity", num(0)},
+      {"AppleRawMaxCapacity", num(5000)},
+      {"NominalChargeCapacity", num(5000)},
+      {"DesignCapacity", num(5000)},
+      {"Voltage", num(0)},
+      {"Amperage", num(0)},
+      {"InstantAmperage", num(0)},
+      {"Temperature", num(0)},
+      {"CycleCount", num(0)},
+      {"BatteryData", std::move(bdata)},
+      {"Serial", str("TUXBATTERY001")},
+  };
+  n.parent = parent;
+  g_battery = static_cast<int>(g_nodes.size());
+  g_nodes[parent].children.push_back(g_battery);
+  g_nodes.push_back(std::move(n));
+}
 
 void add_smc() {
   int parent = -1;
@@ -945,6 +1110,7 @@ void load() {
   add_virtual_services();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
+  if (g_battery < 0 && g_enable_battery && identity::mac()) add_battery();
   add_network_stack();
   add_smc();
   add_haptics();
@@ -1140,7 +1306,10 @@ bool prop_match(const Value& props, const Value& want) {
 bool matches(int i, const Value& m) {
   const Node& n = g_nodes[i];
   // A program kept from the GPU finds no accelerator, and Metal gives it no device.
-  if (n.cls == "RgfxAccelerator" && gpu::kept_from_here()) return false;
+  if ((n.cls == "RgfxAccelerator" || (n.name == "IntelAccelerator" && n.parent >= 0 &&
+                                      g_nodes[n.parent].cls == "RgfxAccelerator")) &&
+      gpu::kept_from_here())
+    return false;
   if (const Value* v = m.get("IOProviderClass"))
     if (!conforms(n, v->s)) return false;
   if (const Value* v = m.get("IOClass"))
@@ -1330,6 +1499,7 @@ void ool_reply(ReplySpec& out, const std::vector<uint8_t>& bytes) {
 struct FrontBuffer {
   std::mutex lock;  // its fields
   uint32_t id = 0;
+  bool pre_read = false;  // Intel display pipe already ran iosurface::cpu_reads()
   hostlink::Picture picture{};
 };
 FrontBuffer g_fronts[2];
@@ -1391,16 +1561,19 @@ thread_local uint32_t t_front_read = 0;
 bool front_lock(hostlink::Picture* out, unsigned head) {
   auto& front = g_fronts[head];
   uint32_t id;
+  bool pre_read = false;
   {
     std::lock_guard<std::mutex> hold(front.lock);
     id = front.id;
+    pre_read = front.pre_read;
     iosurface::Props lay;
     void* base = nullptr;
     if (!id || !iosurface::hold(id, &lay, &base)) return false;
     *out = front.picture;
   }
   // Tuxintosh: the panel skips this frame on failure and will not unlock it.
-  if (!iosurface::cpu_reads(id, head)) {
+  // An Intel display pipe can already have synchronised its scanout surface.
+  if (!pre_read && !iosurface::cpu_reads(id, head)) {
     iosurface::unhold(id);
     return false;
   }
@@ -1423,7 +1596,8 @@ std::atomic<bool> g_intel_scanout[2]{};
 // reads the surface no more. `since_ns` (with by_host): when the compositor gave the swap, which
 // the host times its part of the frame from (kernel/gpu_link.h's kPresent).
 void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* copied = nullptr,
-             uint64_t since_ns = 0, uint32_t* deferred_front = nullptr, unsigned head = 0) {
+             uint64_t since_ns = 0, uint32_t* deferred_front = nullptr, unsigned head = 0,
+             bool pre_read = false) {
   auto& front = g_fronts[head];
   if (copied) *copied = false;
   if (surface_id != front.id) {
@@ -1458,12 +1632,16 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       std::lock_guard<std::mutex> hold(front.lock);
       old = front.id;
       front.id = surface_id;
+      front.pre_read = pre_read;
       front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
     }
     // Tuxintosh: Intel presents under the pipe mutex. The final release can
     // wait on the GPU. Transfer the old front-buffer hold to the worker.
     if (deferred_front) *deferred_front = old;
     else if (old) iosurface::unhold(old);
+  } else {
+    std::lock_guard<std::mutex> hold(front.lock);
+    front.pre_read = pre_read;
   }
 #ifdef __x86_64__
   if (!head) {
@@ -1910,13 +2088,102 @@ struct PointerDelivery {
   }
 };
 
+// Lossless keyboard delivery: never drop a key-down or key-up when WindowServer
+// lags behind or misses a wake notification.
+struct KeyboardDelivery {
+  struct Event {
+    uint32_t size;
+    uint8_t data[128];
+  };
+  static constexpr size_t kLimit = 512;
+  std::deque<Event> pending;
+  std::condition_variable changed;
+  bool armed = false;
+  int node = -1;
+  pid_t worker = 0;
+  bool post(HidService& d, const void* data, uint32_t size) {
+    auto result = HidRing{d.queue}.push(data, size);
+    if (result == HidRing::Result::wake) hid_wake(d);
+    return result != HidRing::Result::full;
+  }
+  void drain(HidService& d) {
+    while (!pending.empty()) {
+      const auto& e = pending.front();
+      if (!post(d, e.data, e.size)) break;
+      pending.pop_front();
+    }
+  }
+  static void* monitor(void* arg) {
+    auto& self = *static_cast<KeyboardDelivery*>(arg);
+    std::unique_lock<std::mutex> lock(g_hid_lock);
+    for (;;) {
+      self.changed.wait(lock, [&] { return self.armed; });
+      unsigned delay = self.pending.empty() ? 15 : 2;
+      unsigned stalled = 0;
+      uint32_t last = UINT32_MAX;
+      while (self.armed) {
+        self.changed.wait_for(lock, std::chrono::milliseconds(delay));
+        HidService* d = hid_service_for(kUsagePageGenericDesktop, kUsageKeyboard);
+        if (!d || d->node != self.node || !d->notify_port || !d->queue) {
+          self.pending.clear();
+          self.armed = false;
+          break;
+        }
+        const HidRing ring{d->queue};
+        uint32_t h = ring.head();
+        if (h == ring.tail() && self.pending.empty()) {
+          self.armed = false;
+          break;
+        }
+        if (h != last) { last = h; stalled = 0; }
+        else ++stalled;
+        if (stalled && h != ring.tail() && !ipc::peek(d->notify_port, nullptr)) hid_wake(*d);
+        self.drain(*d);
+        delay = stalled >= 5 ? 200 : (stalled >= 2 || self.pending.empty()) ? 15 : 2;
+      }
+    }
+  }
+  void enqueue(HidService& d, const void* data, uint32_t size) {
+    if (size > sizeof(Event::data)) return;
+    if (worker != getpid()) {
+      pthread_t thread;
+      if (create_host_thread(&thread, nullptr, monitor, this) != 0) {
+        if (HidRing{d.queue}.push(data, size) != HidRing::Result::posted &&
+            !ipc::peek(d.notify_port, nullptr)) hid_wake(d);
+        return;
+      }
+      pthread_detach(thread);
+      worker = getpid();
+    }
+    if (node != d.node) { pending.clear(); node = d.node; }
+    const bool buffered = !pending.empty();
+    if (buffered) drain(d);
+    if (!pending.empty() || !post(d, data, size)) {
+      if (pending.size() < kLimit) {
+        auto& e = pending.emplace_back();
+        e.size = size;
+        memcpy(e.data, data, size);
+      }
+    }
+    if (!armed || (!buffered && !pending.empty())) {
+      armed = true;
+      changed.notify_one();
+    }
+  }
+};
+
 // The HID client owns its queue and notification port for the life of this
-// process. Do not start workers in clients which never receive pointer input.
+// process. Do not start workers in clients which never receive pointer/keyboard input.
 void hid_enqueue(HidService& d, const void* data, uint32_t size) {
   if (!d.queue || !d.notify_port) return;
   if (d.usage_page == kUsagePageGenericDesktop && d.usage == kUsagePointer) {
     static PointerDelivery* const pointer = new PointerDelivery();
     pointer->enqueue(d, data, size);
+    return;
+  }
+  if (d.usage_page == kUsagePageGenericDesktop && d.usage == kUsageKeyboard) {
+    static KeyboardDelivery* const keyboard = new KeyboardDelivery();
+    keyboard->enqueue(d, data, size);
     return;
   }
   auto result = HidRing{d.queue}.push(data, size);
@@ -2597,11 +2864,35 @@ void intel_vbl(uint64_t page) {
 
 void* fb_watch(void* opaque) {
   const unsigned head = static_cast<Framebuffer*>(opaque) == &g_framebuffers[1] ? 1u : 0u;
-  hostlink::PanelPacer pacer;
+  // Align wakeups directly to intel_vbl()'s commpage::absolute_time() grid
+  // (+50 us guard) so WindowServer's StdFBShmem_t vblCount advances strictly
+  // monotonically (+1) at exact panelRefreshHz() spacing with zero phase beat.
+  constexpr uint64_t second = 1000000000ull;
+  uint64_t next_abs_tick = 0;
+  int last_hz = 0;
   for (;;) {
-    pacer.wait(hostlink::panelRefreshHz());
-    intel_vbl(g_vbl_page[head].load());
-    if (!g_intel_scanout[head].load()) hostlink::changed(false, head);
+    const int hz = hostlink::panelRefreshHz();
+    const uint64_t now_abs = commpage::absolute_time();
+    const uint64_t cur_abs_tick = (now_abs / second) * static_cast<uint64_t>(hz) +
+                                  ((now_abs % second) * static_cast<uint64_t>(hz)) / second;
+    if (hz != last_hz || next_abs_tick <= cur_abs_tick || next_abs_tick > cur_abs_tick + 2) {
+      last_hz = hz;
+      next_abs_tick = cur_abs_tick + 1;
+    }
+    const uint64_t sec = next_abs_tick / static_cast<uint64_t>(hz);
+    const uint64_t sub = next_abs_tick % static_cast<uint64_t>(hz);
+    const uint64_t due_abs = sec * second + (sub * second + static_cast<uint64_t>(hz) - 1) / static_cast<uint64_t>(hz) + 50000ull;
+    if (due_abs > now_abs) {
+      timespec mono{};
+      clock_gettime(CLOCK_MONOTONIC, &mono);
+      const uint64_t target_mono = static_cast<uint64_t>(mono.tv_sec) * second +
+                                   static_cast<uint64_t>(mono.tv_nsec) + (due_abs - now_abs);
+      timespec due_ts{static_cast<time_t>(target_mono / second), static_cast<long>(target_mono % second)};
+      while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &due_ts, nullptr) == EINTR) {}
+    }
+    ++next_abs_tick;
+    intel_vbl(g_vbl_page[head].load(std::memory_order_relaxed));
+    if (!g_intel_scanout[head].load(std::memory_order_relaxed)) hostlink::changed(false, head);
   }
   return nullptr;
 }

@@ -381,6 +381,9 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     if (addr) vm::release(addr, len);
     return false;
   }
+#ifdef MADV_HUGEPAGE
+  if (len >= (2u << 20)) madvise(r, len, MADV_HUGEPAGE);
+#endif
   g_local.push_back({id, addr, len, 1, in_ram, ram_at});
   *out = g_local.back();
   if (!create) retry_debits(*out);

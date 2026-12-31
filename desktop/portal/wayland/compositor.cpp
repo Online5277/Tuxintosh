@@ -107,12 +107,15 @@ static bool publish(int dir,const QByteArray& name,const QByteArray& bytes,ino_t
 #include "pointer.h"
 #include "selection.h"
 #include "activation.h"
+#include "presentation.h"
 #include <QtWaylandCompositor/QWaylandDrag>
 #include <QtWaylandCompositor/private/qwaylandsurface_p.h>
 #include <QtWaylandCompositor/private/qwaylandseat_p.h>
 #include <QtWaylandCompositor/private/qwaylandpointer_p.h>
 #include <QtWaylandCompositor/private/qwaylandxdgshell_p.h>
 #include <QtWaylandCompositor/private/qwldatadevice_p.h>
+#include <QtWaylandCompositor/private/qwldatadevicemanager_p.h>
+#include <QtWaylandCompositor/private/qwaylandxdgshell_p.h>
 struct Window {
     int id=0,container=0,sibling=0,stackRevision=0;
     QPoint position;
@@ -134,6 +137,11 @@ struct Window {
     bool opaque=false;
     QByteArray prefix;
     ino_t shmInode=0;
+    QByteArray jsonPrefix, jsonSuffix;
+    QSize cachedSize, cachedDest;
+    QRectF cachedSource;
+    int cachedOwner=-1, cachedScale=0;
+    bool cachedOpaque=false, cachedDma=false, cachedPassThrough=false;
     bool metadata=true, published=false, dma=false, retry=false;
     bool redrawQueued=false, sentOnCommit=false, dismissed=false, popupGrab=false;
     qint64 seq=0,sent=0;
@@ -150,14 +158,17 @@ struct Portal : QObject {
     PointerBridge pointer;
     SelectionBridge selection;
     Activation activation;
+    Presentation presentation;
     QWaylandOutput* output=nullptr;
     QWaylandSeat* seat=nullptr;
-    // Qt 6.4 advertises a v4 seat, so native clients that batch wheel
-    // input until wl_pointer.frame never dispatch even a complete turn.
-    // Offer v5 through the same Qt seat, respecting lower bind versions.
-    // The bundled satellite already translates v4 to v5 and also frames
-    // relative-only motion. Keep that adapter on the original Qt seat.
+    // QtWaylandCompositor (including Qt 6.12) still advertises a v4 wl_seat
+    // and a v1 wl_data_device_manager. Native Chromium/Electron clients batch
+    // wheel input until wl_pointer.frame (v5) and never scroll on v4; modern
+    // GLFW clients (e.g. kitty 0.51+) require wl_data_device_manager v3.
+    // Offer v5 wl_seat (except to xwayland-satellite, which translates v4->v5)
+    // and v3 wl_data_device_manager through the same Qt objects.
     wl_global* framedSeat=nullptr;
+    wl_global* dataMgr3=nullptr;
     static bool isSatellite(const wl_client* client){
         pid_t pid=0;
         wl_client_get_credentials(const_cast<wl_client*>(client),&pid,nullptr,nullptr);
@@ -165,8 +176,13 @@ struct Portal : QObject {
             .endsWith(QStringLiteral("/xwayland-satellite"));
     }
     static bool seatFilter(const wl_client* client,const wl_global* g,void* context){
-        if(strcmp(wl_global_get_interface(g)->name,"wl_seat"))return true;
-        return (g==static_cast<Portal*>(context)->framedSeat)!=isSatellite(client);
+        auto* portal=static_cast<Portal*>(context);
+        const char* name=wl_global_get_interface(g)->name;
+        if(!strcmp(name,"wl_seat"))
+            return (g==portal->framedSeat)!=isSatellite(client);
+        if(portal->dataMgr3 && !strcmp(name,"wl_data_device_manager"))
+            return g==portal->dataMgr3;
+        return true;
     }
     static void bindSeat(wl_client* client,void* context,uint32_t version,uint32_t id){
         auto* resource=QWaylandSeatPrivate::get(static_cast<Portal*>(context)->seat)->add(client,id,int(version));
@@ -178,6 +194,10 @@ struct Portal : QObject {
 #else
         Q_UNUSED(resource);
 #endif
+    }
+    static void bindDataMgr(wl_client* client,void* context,uint32_t version,uint32_t id){
+        auto* mgr=QWaylandCompositorPrivate::get(&static_cast<Portal*>(context)->comp)->dataDeviceManager();
+        if(mgr)mgr->add(client,id,int(version));
     }
     // Qt's pointer implementation lacks frame boundaries as well. Finish
     // the departing client's leave even when the new focus is null.
@@ -409,6 +429,11 @@ struct Portal : QObject {
             SeatRelease::schedule(portal->comp.display(),msg->resource);
             return;
         }
+        if(msg->arguments_count==0 && !strcmp(msg->message->name,"commit") &&
+           !strcmp(wl_resource_get_class(msg->resource),"wl_surface")){
+            portal->presentation.commit(msg->resource);
+            return;
+        }
         if(msg->arguments_count!=4 ||
            strcmp(msg->message->name,"start_drag") || strcmp(wl_resource_get_class(msg->resource),"wl_data_device"))return;
         portal->cancelDrag();
@@ -499,6 +524,8 @@ struct Portal : QObject {
     QTimer tick;
     int frameClock=-1;
     QSocketNotifier* frameNotifier=nullptr;
+    uint64_t pumpTick=0;
+    QElapsedTimer lastPointer;
     xkb_state* state=nullptr;
     Portal(int b,int in,QSize wh,QSize screen,int hz):bridge(b),input(in),target(wh) {
         comp.setSocketName("tuxintosh-0");
@@ -513,7 +540,9 @@ struct Portal : QObject {
         seat=comp.defaultSeat();
         // Qt still advertises v4 as of 6.12.
         framedSeat=wl_global_create(comp.display(),&wl_seat_interface,5,this,bindSeat);
-        if(framedSeat)wl_display_set_global_filter(comp.display(),seatFilter,this);
+        if(QWaylandCompositorPrivate::get(&comp)->dataDeviceManager())
+            dataMgr3=wl_global_create(comp.display(),&wl_data_device_manager_interface,3,this,bindDataMgr);
+        if(framedSeat || dataMgr3)wl_display_set_global_filter(comp.display(),seatFilter,this);
         // Emitted while dispatching the request inputRequest() just checked.
         connect(seat,&QWaylandSeat::cursorSurfaceRequest,this,[this](QWaylandSurface* s,int x,int y){
             if(!cursorAllowed)return;
@@ -645,15 +674,25 @@ struct Portal : QObject {
                 readEvents();wl_display_flush_clients(comp.display());
             });
         }
+        const long period=(1000000000L+hz/2)/hz;
+        const uint64_t bgStride=std::max<uint64_t>(1,static_cast<uint64_t>((hz+15)/40));
+        presentation.setup(comp.display(),output,static_cast<uint32_t>(period));
         // The interval in milliseconds (e.g. 14 for 72 Hz) drifts from the
         // advertised output rate. A periodic monotonic timer keeps its phase
         // through ordinary scheduling jitter, without a polling loop.
-        const auto pump=[this,hz]{
+        const auto pump=[this,hz,period,bgStride]{
             if(stopping){QCoreApplication::exit(stopping==2?70:0);return;}
+            ++pumpTick;
             readEvents();
             // Periodic safety scan, or original per-tick scan if the watch fails.
             if(inputWatch<0 || inputTicks--<=0){readInput();inputTicks=hz-1;}
             pointer.tick();
+            const bool active=isActive();
+            presentation.setRefresh(static_cast<uint32_t>(active ? period : period*bgStride));
+            if(!active && (pumpTick%bgStride)!=0){
+                wl_display_flush_clients(comp.display());
+                return;
+            }
             if(auto* skip=deferredSurface(hz)){
                 // Mark callbacks eligible as in QWaylandOutput::frameStarted,
                 // except on this one surface. Commits and input are unaffected.
@@ -669,6 +708,7 @@ struct Portal : QObject {
                 // initial mapping alone must not defer the next commit.
                 w.sentOnCommit=w.sentOnCommit && w.sent!=sent;
             }
+            presentation.present();
             updateCursor();
             output->sendFrameCallbacks();
             wl_display_flush_clients(comp.display());
@@ -680,7 +720,6 @@ struct Portal : QObject {
             connect(&tick,&QTimer::timeout,this,pump);
             tick.start(std::max(1,(1000+hz/2)/hz));
         };
-        const long period=(1000000000L+hz/2)/hz;
         const itimerspec when{{0,period},{0,period}};
         frameClock=timerfd_create(CLOCK_MONOTONIC,TFD_NONBLOCK|TFD_CLOEXEC);
         if(frameClock<0 || timerfd_settime(frameClock,0,&when,nullptr)<0){
@@ -716,9 +755,10 @@ struct Portal : QObject {
         selection.cancel();
         while(!windows.empty())remove(windows.begin()->first);
         wl_display_destroy_clients(comp.display());
-        if(framedSeat){
+        if(framedSeat || dataMgr3){
             wl_display_set_global_filter(comp.display(),nullptr,nullptr);
-            wl_global_destroy(framedSeat);
+            if(framedSeat)wl_global_destroy(framedSeat);
+            if(dataMgr3)wl_global_destroy(dataMgr3);
         }
         xkb_state_unref(state);
     }
@@ -734,8 +774,18 @@ struct Portal : QObject {
         }
         return 0;
     }
+    bool isActive()const{
+        if(keyboard!=0 || !buttons.empty() || dragOrigin!=nullptr || pointer.captured() || pumpTick<60)
+            return true;
+        if(mouse!=0 && lastPointer.isValid() && lastPointer.elapsed()<500)
+            return true;
+        for(const auto& [id,w]:windows){
+            if(!w.published)return true;
+        }
+        return false;
+    }
     bool early(const Window& w)const{
-        if(w.sentOnCommit || w.retry)return false;
+        if(w.sentOnCommit || w.retry || !isActive())return false;
         if(w.dma)return true;
         // Only a fully mapped, standalone SHM window may publish early.
         // Leave parent/child and popup transactions on the regular tick.
@@ -835,6 +885,7 @@ struct Portal : QObject {
         for(auto& [sub,x]:windows)if(x.container==id)children.push_back(sub);
         for(auto sub:children)remove(sub);
         unpublish(w,true);
+        presentation.discardSurface(w.surface);
         if(w.view) {w.view->setSurface(nullptr);w.view->deleteLater();}
         windows.erase(i);
         fprintf(stderr,"wayland toplevel %d removed\n",id);
@@ -859,12 +910,13 @@ struct Portal : QObject {
     }
     bool dismiss(Window& w){
         if(!w.popup || !w.published || w.dismissed)return false;
-        // A tooltip may have an explicitly empty input region. It must
-        // never swallow clicks intended for its owner.
-        const bool interactive=w.surface && !QWaylandSurfacePrivate::get(w.surface)->inputRegion.isEmpty();
+        // Non-grabbing tooltips and tab hover cards (e.g. Chromium/Brave) must
+        // dismiss without swallowing clicks intended for their owner window.
+        const bool interactive=w.popupGrab && w.surface &&
+            !QWaylandSurfacePrivate::get(w.surface)->inputRegion.isEmpty();
         w.dismissed=true;
         w.popup->sendPopupDone();
-        return w.popupGrab && interactive;
+        return interactive;
     }
     void setMode(int id,bool fullscreen,bool on){
         auto i=windows.find(id);
@@ -1010,6 +1062,28 @@ struct Portal : QObject {
     void describe(Window& w){
         if(w.size.isEmpty() || (!w.top && !w.popup && !w.container))return;
         const int owner=parent(w);
+        const int scale=w.surface->bufferScale();
+        const bool passThrough=(w.container || w.popup)
+            ? QWaylandSurfacePrivate::get(w.surface)->inputRegion.isEmpty() : false;
+        // Zero-allocation JSON fast path: steady-state 160 Hz DMA frames only
+        // change "seq", so splice the new integer between cached prefix/suffix.
+        if(w.published && !w.metadata && !w.jsonPrefix.isEmpty() &&
+           w.top && !w.popup && !w.container &&
+           owner==w.cachedOwner && scale==w.cachedScale &&
+           w.size==w.cachedSize && w.destination==w.cachedDest &&
+           w.source==w.cachedSource && w.opaque==w.cachedOpaque &&
+           w.dma==w.cachedDma && passThrough==w.cachedPassThrough){
+            QByteArray num=QByteArray::number(w.seq);
+            QByteArray out;
+            out.reserve(w.jsonPrefix.size()+num.size()+w.jsonSuffix.size());
+            out.append(w.jsonPrefix);
+            out.append(num);
+            out.append(w.jsonSuffix);
+            if(!publish(bridge,w.prefix+".json",out)){
+                unlinkat(bridge,(w.prefix+".bgra").constData(),0);stopping=2;return;
+            }
+            return;
+        }
         const auto geom=w.xdg?w.xdg->windowGeometry():QRect();
         const bool custom=qgetenv("TUXINTOSH_DECORATIONS")=="client" ||
             (w.top && w.top->decorationMode()==Top::ClientSideDecoration &&
@@ -1017,7 +1091,7 @@ struct Portal : QObject {
         QJsonObject obj{{"session",qint64(gpu.session)},{"id",w.id},{"parent",owner},
                         {"popup",!w.popup.isNull()},{"client_frame",custom},{"fullscreen",w.full},{"maximized",w.maximized},
                         {"mode_revision",w.modeRevision},{"raise",w.raised},{"minimize",w.minimize},{"move",w.drag},{"resize",w.adjust},{"edges",w.edges},
-                        {"scale",w.surface->bufferScale()},{"opaque",w.opaque},
+                        {"scale",scale},{"opaque",w.opaque},
                         {"logical_width",w.destination.width()},{"logical_height",w.destination.height()},
                         {"source_x",w.source.x()},{"source_y",w.source.y()},
                         {"source_width",w.source.width()},{"source_height",w.source.height()},
@@ -1030,7 +1104,7 @@ struct Portal : QObject {
             obj["sibling"]=w.sibling;obj["above"]=w.above;obj["stack_revision"]=w.stackRevision;
         }
         if(w.container || w.popup)
-            obj["pass_through"]=QWaylandSurfacePrivate::get(w.surface)->inputRegion.isEmpty();
+            obj["pass_through"]=passThrough;
         if(w.top){
             obj["min_width"]=w.top->minSize().width();obj["min_height"]=w.top->minSize().height();
             obj["max_width"]=w.top->maxSize().width();obj["max_height"]=w.top->maxSize().height();
@@ -1039,9 +1113,24 @@ struct Portal : QObject {
             auto offset=w.popup->configuredGeometry().topLeft()-geom.topLeft();
             if(owner && windows.at(owner).xdg)offset+=windows.at(owner).xdg->windowGeometry().topLeft();
             obj["x"]=offset.x();obj["y"]=offset.y();
+            obj["pass_through"]=passThrough;
         }
-        if(!publish(bridge,w.prefix+".json",QJsonDocument(obj).toJson(QJsonDocument::Compact))){
+        const QByteArray bytes=QJsonDocument(obj).toJson(QJsonDocument::Compact);
+        if(!publish(bridge,w.prefix+".json",bytes)){
             unlinkat(bridge,(w.prefix+".bgra").constData(),0);stopping=2;return;
+        }
+        if(w.top && !w.popup && !w.container){
+            const QByteArray tag="\"seq\":";
+            const qsizetype at=bytes.indexOf(tag);
+            if(at>=0){
+                qsizetype end=at+tag.size();
+                while(end<bytes.size() && bytes[end]>='0' && bytes[end]<='9')++end;
+                w.jsonPrefix=bytes.left(at+tag.size());
+                w.jsonSuffix=bytes.mid(end);
+                w.cachedOwner=owner;w.cachedScale=scale;
+                w.cachedSize=w.size;w.cachedDest=w.destination;w.cachedSource=w.source;
+                w.cachedOpaque=w.opaque;w.cachedDma=w.dma;w.cachedPassThrough=passThrough;
+            }
         }
         if(!w.published)fprintf(stderr,"wayland toplevel %d mapped %dx%d\n",w.id,w.size.width(),w.size.height());
         w.published=true;w.metadata=false;
@@ -1120,6 +1209,9 @@ struct Portal : QObject {
         if(op=="copy" && args.size()==3 && keyboard==w.id && n[2]>0){
             selection.arm(w.surface,w.id,n[2]);return;
         }
+        if(op=="syncpaste" && args.size()==3 && keyboard==w.id && n[2]>0){
+            selection.paste(w.surface,w.id,n[2]);return;
+        }
         if(op=="paste" && args.size()==4 && keyboard==w.id && n[2]>0 && (n[3]==0 || n[3]==1)){
             if(!selection.paste(w.surface,w.id,n[2]))return;
             // Long transfers complete after AppKit restored physical Super.
@@ -1191,14 +1283,18 @@ struct Portal : QObject {
         const bool scroll=(op=="scroll" || op=="scroll120") && args.size()==6 &&
             n[2]>=-maxTurn && n[2]<=maxTurn && n[3]>=-maxTurn && n[3]<=maxTurn && (n[2] || n[3]);
         if((!move && !button && !scroll) || w.size.isEmpty())return;
+        lastPointer.start();
         const int x=n[move?2:4],y=n[move?3:5];
-        if(pointer.captured() && mouse!=w.id &&
-           (!windows.count(mouse) || root(mouse)!=root(w.id)))return;
         const bool press=button && n[3];
-        // A second down of a held button indicates a missing release
-        // (menu, external picker or interrupted native drag). Repair the
-        // old grab before routing this event, including across roots.
-        if(press && buttons.count(n[2]))releaseButtons();
+        if(pointer.captured() && mouse!=w.id &&
+           (!windows.count(mouse) || root(mouse)!=root(w.id))){
+            if(!windows.count(mouse) || keyboard!=root(mouse))pointer.focus(0,nullptr,{});
+            else return;
+        }
+        // A second down of a held button or a fresh press during an active drag
+        // indicates a missing release (menu, tab detach, popup or external picker).
+        // Repair the old grab before routing this event so input never freezes.
+        if(press && (buttons.count(n[2]) || dragOrigin))releaseButtons();
         if(dragOrigin && (!buttons.count(272) || !surfaceId(dragOrigin) ||
                          (dragSource.supplied && !dragSource.handle)))releaseButtons();
         if(dragOrigin){
@@ -1254,16 +1350,51 @@ struct Portal : QObject {
     }
     void readEvents(){
         if(fifo<0)return;
-        for(int i=0;i<16;++i){
+        for(int i=0;i<256;++i){
             char buf[4096];
-            auto n=read(fifo,buf,sizeof(buf));if(n<=0)return;
+            auto n=read(fifo,buf,sizeof(buf));
+            if(n<=0)break;
             lines.append(buf,n);
-            for(auto end=lines.indexOf('\n');end>=0;end=lines.indexOf('\n')){
-                if(end>0 && end<256)route(lines.left(end));
-                lines.remove(0,end+1);
-            }
-            if(lines.size()>255)lines.clear();
+            if(lines.size()>131072)break;
         }
+        if(lines.isEmpty())return;
+        // Coalesce consecutive pointer moves for the same window within a drained
+        // batch (prevents 1000 Hz mouse-hover floods from thrashing Chromium/Electron
+        // DOM hit-testing and tooltip churn) while preserving exact ordering with
+        // clicks, scrolls, keys, leaves, and focus changes.
+        QByteArray pendingMove;
+        int pendingMoveWin=0;
+        auto flushMove=[&]{
+            if(!pendingMove.isEmpty()){
+                route(pendingMove);
+                pendingMove.clear();
+                pendingMoveWin=0;
+            }
+        };
+        qsizetype pos=0;
+        for(qsizetype end=lines.indexOf('\n',pos);end>=0;end=lines.indexOf('\n',pos)){
+            const qsizetype len=end-pos;
+            if(len>0 && len<256){
+                const QByteArray line=lines.mid(pos,len);
+                const qsizetype sp=line.indexOf(' ');
+                int winId=0;
+                const bool isMove=sp>0 && line.size()>sp+6 &&
+                    !memcmp(line.constData()+sp," move ",6) &&
+                    std::from_chars(line.constData(),line.constData()+sp,winId).ec==std::errc{};
+                if(isMove){
+                    if(pendingMoveWin && pendingMoveWin!=winId)flushMove();
+                    pendingMoveWin=winId;
+                    pendingMove=line;
+                }else{
+                    flushMove();
+                    route(line);
+                }
+            }
+            pos=end+1;
+        }
+        flushMove();
+        if(pos>0)lines.remove(0,pos);
+        if(lines.size()>255)lines.clear();
     }
     void readInput() {
         int fd=openat(input,".",O_RDONLY|O_CLOEXEC|O_DIRECTORY);

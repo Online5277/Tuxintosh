@@ -71,7 +71,10 @@ class Providers(unittest.TestCase):
             name = args[-1].split(":", 1)[1]
             owner = 999 if self.race else self.procs[name].pid
             return Mock(stdout=io.BytesIO(f"uint32 {owner}\n".encode()), poll=lambda: 0)
-        name = next(k for k, v in portal["BINS"].items() if v == args[0])
+        if args[0] == "/usr/bin/python3" and len(args) > 2 and args[2].endswith("session-notifications.py"):
+            name = portal["NOTIF"]
+        else:
+            name = next(k for k, v in portal["BINS"].items() if v == args[0])
         if env[address] == self.login:
             self.assertNotIn("--replace", args)
         child = Mock(pid=100+len(self.procs), env=env.copy(), poll=Mock(return_value=None))
