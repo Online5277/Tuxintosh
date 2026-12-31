@@ -492,17 +492,6 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
   if (in.size() > gpulink::kScalars || out.size() > gpulink::kScalars ||
       struct_in.size() > gpulink::kStructMax)
     return kIOReturnBadArgument;
-  if (selector == kRgfxSelSurfaceBlock && in.size() == 6 && op == gpulink::kMethod) {
-    // A surface's block in place (base, length, size, 1, IOSurfaceID, cacheable): the host
-    // hears where the surface's pixels lie in the surface RAM. One that lies in none is copied.
-    uint64_t at = 0, length = 0;
-    if (!iosurface::pages_for_gpu(static_cast<uint32_t>(in[4]), in[0], in[1], &at, &length))
-      return kIOReturnUnsupported;
-    std::vector<uint64_t> more(in);
-    more.push_back(at);
-    more.push_back(length);
-    return host_method(selector, more, struct_in, struct_out_max, out, struct_out, op);
-  }
   if (selector == kRgfxSelFree && in.size() == 1) {
     // The block leaves the process before the host learns of its release.
     std::lock_guard<std::mutex> hold(g_lock);
@@ -514,9 +503,6 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
       g_blocks.erase(it);
     }
   }
-  uint32_t generation = 0;
-  int fd = take_connection(&generation);
-  if (fd < 0) return kIOReturnNotReady;
   gpulink::Request rq{};
   rq.magic = gpulink::kMagic;
   rq.op = op;
@@ -526,9 +512,23 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
   rq.struct_in_size = static_cast<uint32_t>(struct_in.size());
   rq.struct_out_max = struct_out_max;
   for (size_t i = 0; i < in.size(); ++i) rq.in[i] = in[i];
+  uint32_t surface = 0;
+  if (selector == kRgfxSelSurfaceBlock && op == gpulink::kMethod) {
+    // Only the kernel adds the RAM offset and length to the bundle's six
+    // inputs. Keep those pages reserved until the host answers.
+    if (in.size() != 6 || !in[4] || in[4] > UINT32_MAX) return kIOReturnUnsupported;
+    surface = static_cast<uint32_t>(in[4]);
+    if (!iosurface::hold_for_gpu(surface, in[0], in[1], &rq.in[6], &rq.in[7]))
+      return kIOReturnUnsupported;
+    rq.scalars_in = 8;
+  }
+  uint32_t generation = 0;
+  int fd = take_connection(&generation);
   gpulink::Reply rp{};
-  const bool answered = exchange(fd, rq, struct_in.data(), rp, struct_out);
-  give_connection(fd, generation, answered);
+  const bool answered = fd >= 0 && exchange(fd, rq, struct_in.data(), rp, struct_out);
+  if (fd >= 0) give_connection(fd, generation, answered);
+  if (surface) iosurface::finish_gpu_request(surface);
+  if (fd < 0) return kIOReturnNotReady;
   if (!answered) {
     // The client ended under the call (its close here, or the host's end).
     struct_out.clear();
@@ -1114,7 +1114,9 @@ bool surface_ram(int* fd, uint64_t* size) {
   return false;
 }
 
-void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u}); }
+int32_t surface_lock(uint32_t id, bool read_only) {
+  return any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u});
+}
 
 #ifdef __x86_64__
 bool scanout_copy(uint32_t id, hostlink::GpuFrame& frame) {

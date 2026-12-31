@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <sys/resource.h>
 #include <sys/wait.h>
+#include <thread>
 
 namespace idroid {
 bool retiring_on_exec(){return false;}
@@ -191,6 +192,108 @@ static void check_display_fork() {
   close(pair[0]);
   close(pair[1]);
   gpu::g_display_fd = -1;
+}
+
+static void answer(int fd, int32_t result = 0) {
+  gl::Reply reply{};
+  reply.result = result;
+  assert(send(fd, &reply, sizeof reply, MSG_NOSIGNAL) == sizeof reply);
+}
+
+static gl::Request request(int fd, gl::Op op) {
+  gl::Request rq{};
+  assert(recv(fd, &rq, sizeof rq, MSG_TRUNC) == sizeof rq);
+  assert(rq.magic == gl::kMagic && rq.op == op);
+  return rq;
+}
+
+static void check_surface_sync() {
+  // Gate the GPU replies on the other end of each socket. No sleeps or
+  // scheduling assumptions decide whether a release overlaps the call.
+  alarm(10);
+  int client[2], plain[2];
+  assert(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, client));
+  assert(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, plain));
+  gpu::g_idle.push_back(client[0]);
+  gpu::g_plain_pid = getpid();
+  gpu::g_plain.push_back(plain[0]);
+  for (bool drop_during_bind : {false, true}) {
+    iosurface::Props props{};
+    props.alloc_size = vm::kPage;
+    uint32_t id;
+    std::vector<uint8_t> bytes;
+    assert(!iosurface::create(props, id, &bytes));
+    uint64_t base;
+    memcpy(&base, bytes.data(), sizeof base);
+    std::vector<uint64_t> out(5);
+    const std::vector<uint64_t> in{base, vm::kPage, vm::kPage, 1, id, 1};
+    // Only the kernel can supply the two extra host-side layout fields.
+    auto extra = in;
+    extra.resize(8);
+    assert(gpu::host_method(gpu::kRgfxSelSurfaceBlock, extra, {}, 0, out, bytes) ==
+           gpu::kIOReturnUnsupported);
+    std::thread bind([&] {
+      assert(!gpu::host_method(gpu::kRgfxSelSurfaceBlock, in, {}, 0, out, bytes));
+    });
+    auto rq = request(client[1], gl::kMethod);
+    assert(rq.selector == gpu::kRgfxSelSurfaceBlock && rq.scalars_in == 8 && rq.in[4] == id);
+    assert(rq.in[6] == vm::kPage && rq.in[7] == vm::kPage);
+    if (drop_during_bind) {
+      // The block can still be registered by the host until it replies.
+      iosurface::unhold(id);
+      assert(iosurface::find(id));
+    }
+    answer(client[1]);
+    bind.join();
+    if (drop_during_bind) {
+      assert(iosurface::g->pending_acks == 1);
+      answer(plain[1]);
+      assert(iosurface::retry_retirement());
+      assert(iosurface::g->pending_acks == 0);
+    } else {
+      // A lost connection must also drop the temporary hold.
+      int lost[2];
+      assert(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, lost));
+      close(lost[1]);
+      gpu::g_idle.push_back(lost[0]);
+      assert(gpu::host_method(gpu::kRgfxSelSurfaceBlock, in, {}, 0, out, bytes) ==
+             gpu::kIOReturnAborted);
+      assert(iosurface::find(id)->refs == 1 && iosurface::g_local.front().refs == 1);
+
+      uint32_t seed = 0;
+      const uint64_t args[]{id, 0, reinterpret_cast<uint64_t>(&seed)};
+      assert(!iosurface::trap(3, args) && seed == 2);
+      answer(plain[1]);
+      assert(!iosurface::trap(2, args) && seed == 2);
+      assert(request(plain[1], gl::kSurfaceLock).in[0] == id);
+      seed = 0;
+      answer(plain[1], gpu::kIOReturnAborted);
+      assert(iosurface::trap(2, args) == uint32_t(gpu::kIOReturnAborted) && !seed);
+      assert(request(plain[1], gl::kSurfaceLock).in[0] == id);
+
+      // A port keeps the backing alive while the local mapping disappears.
+      std::vector<uint64_t> port(1);
+      assert(!iosurface::method(35, {id, 0}, {}, nullptr, port, bytes));
+      std::thread lock([&] {
+        assert(iosurface::trap(2, args) == uint32_t(iosurface::kIOReturnNotFound));
+      });
+      assert(request(plain[1], gl::kSurfaceLock).in[0] == id);
+      iosurface::unhold(id);
+      assert(iosurface::g_local.empty());
+      answer(plain[1]);
+      lock.join();
+      assert(!seed);
+      answer(plain[1]);
+      iosurface::port_gone(id);
+    }
+    assert(request(plain[1], gl::kSurfaceGone).in[0] == id);
+    assert(!iosurface::find(id) && iosurface::g_local.empty());
+  }
+  gpu::g_idle.clear();
+  gpu::g_plain.clear();
+  for (int fd : {client[0], client[1], plain[0], plain[1]}) close(fd);
+  alarm(0);
+  puts("OK IOSurface lock failure, concurrent release, page registration and retirement");
 }
 
 static void check_scanout_slots() {
@@ -413,6 +516,8 @@ int main() {
 #ifdef RGFX_GL_SURFACES_HPP_
   check_gl_windows();
 #endif
+  vm::deny = false;
+  check_surface_sync();
   int stop = gpu::dial();
   assert(stop >= 0);
   close(stop);
