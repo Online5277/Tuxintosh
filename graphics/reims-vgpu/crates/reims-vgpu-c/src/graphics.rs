@@ -579,7 +579,22 @@ pub unsafe extern "C" fn rvg_graphics_device_create(
 ) -> RvgStatus {
     ffi::export(|| {
         // SAFETY: the caller's contract.
-        unsafe { create(config, device) }
+        unsafe { create(config, device, false) }
+    })
+}
+
+/// Tuxintosh's sparse, headless socket device. No change to the PCI ABI.
+///
+/// # Safety
+/// The arguments follow the same contract as rvg_graphics_device_create.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_graphics_device_create_socket(
+    config: *const RvgGraphicsDeviceConfig,
+    device: *mut *mut RvgGraphicsDevice,
+) -> RvgStatus {
+    ffi::export(|| {
+        // SAFETY: the caller's contract.
+        unsafe { create(config, device, true) }
     })
 }
 
@@ -590,6 +605,7 @@ pub unsafe extern "C" fn rvg_graphics_device_create(
 unsafe fn create(
     config: *const RvgGraphicsDeviceConfig,
     device: *mut *mut RvgGraphicsDevice,
+    socket: bool,
 ) -> RvgStatus {
     // SAFETY: the caller's contract.
     let c = match unsafe { sized::read(config) } {
@@ -771,7 +787,13 @@ unsafe fn create(
         headless_modes,
         connected_displays: (c.connected_displays != 0).then_some(c.connected_displays),
     };
-    match GraphicsDevice::with_platform(<Plat as reims_vgpu::ApiPlatform>::process(), config) {
+    let platform = <Plat as reims_vgpu::ApiPlatform>::process();
+    let result = if socket {
+        GraphicsDevice::with_socket_platform(platform, config)
+    } else {
+        GraphicsDevice::with_platform(platform, config)
+    };
+    match result {
         Ok(d) => {
             let h = handle::new(RvgGraphicsDevice {
                 window_tables,

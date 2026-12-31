@@ -2,6 +2,14 @@
 
 The macOS guest submits Metal work through Reims. The Linux GPU service translates it for Vulkan. The display window presents completed frames through Qt and OpenGL. The host accepts NVIDIA's Vulkan driver or experimental AMD acceleration through Mesa RADV. See the [build instructions](../README.md) for the complete driver and host build.
 
+## Metal memory on Linux
+
+The Linux socket service reserves a sparse address range for the GPU's device-local heaps plus the original 1 GiB of shared space. The reservation is rounded to MiB and capped at 32 GiB for the x86-64 guest address map. Pages are mapped on demand and released to Linux after use. PCI devices keep their original layout. Rebuild the kernel, Reims library and GPU host together.
+
+Private Metal buffers use device-local Vulkan memory first. Shared buffers use CPU-accessible memory on discrete GPUs. A large address range does not add physical VRAM. The driver determines how much memory is available alongside other programs. On devices with `VK_EXT_memory_budget`, a new private allocation can trigger early cleanup of idle resources on a tight heap. The check runs at most four times per second per device. A budget estimate alone cannot reject a request or force a spill to system RAM. The per-buffer Metal limit and the separate IOSurface RAM setting are unchanged.
+
+To check the allocator without using graphics memory, compile and run `tests/region_blocks.cpp` with C++20 and assertions enabled. Run the Linux host smoke tests with and without surfaces to check GPU writes at high offsets. For end-to-end checks, compile `tests/metal_region.m` with ARC, Foundation and Metal. Run it separately with `shared` (88 buffers of 12,943,360 bytes), `private` (2.125 GiB) or `large` (4.25 GiB). Allow extra memory for the desktop and driver. Each run verifies both ends of every buffer, replaces alternate buffers and checks again.
+
 ## Texture levels
 
 For ordinary isotropic color samplers with nearest mip filtering, a clamp exactly halfway between two levels selects the lower one on the Apple reference. Vulkan devices can round the other way. The translator moves a bound in the tie interval to a value that selects the intended level. It leaves the space between bounds to the device. Linear mip filtering, integer textures, comparisons and anisotropic sampling keep their existing behavior.

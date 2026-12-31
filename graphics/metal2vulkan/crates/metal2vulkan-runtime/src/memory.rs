@@ -6,6 +6,8 @@
 //! zeroes nothing ahead of need. A buffer reads zero where
 //! [`Device::new_buffer`](crate::Device::new_buffer) zeroes its range.
 
+mod pressure;
+
 use crate::counters::{Counters, Gauge, Metric, Part, Site};
 use crate::device::{lock, Core};
 use crate::error::{Error, Limit};
@@ -3620,6 +3622,44 @@ fn charge_host(core: &Core, bytes: u64) -> Result<(), Error> {
         })
 }
 
+/// Ask on the Vulkan allocation slow path only. A changing budget may bring
+/// forward the existing idle pass, but cannot deny an allocation or cause a
+/// spill to system RAM. Active and in-flight resources are never candidates.
+fn trim_before_allocation(core: &Core, info: &vk::MemoryAllocateInfo<'_>) {
+    let Some(next) = &core.budget_check else { return };
+    if !pressure::due(next, crate::host_time()) {
+        return;
+    }
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut memory = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    // SAFETY: Core owns this physical device's instance and the extension
+    // was enumerated at creation. This is a read-only physical-device query.
+    unsafe {
+        core.instance
+            .vk()
+            .get_physical_device_memory_properties2(core.physical, &mut memory)
+    };
+    let props = memory.memory_properties;
+    let Some(ty) = props.memory_types_as_slice().get(info.memory_type_index as usize) else {
+        return;
+    };
+    let index = ty.heap_index as usize;
+    let Some(heap) = props.memory_heaps_as_slice().get(index) else {
+        return;
+    };
+    if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+        && pressure::trim(
+            heap.size,
+            budget.heap_budget[index],
+            budget.heap_usage[index],
+            info.allocation_size,
+            ALLOCATION_LEN,
+        )
+    {
+        free_idle_inline(core);
+    }
+}
+
 /// [`allocate`] of `info` in its own type, the first, and for Private memory, where that type is
 /// out of device memory, of each other type `bits` allows in the device's order until one is not:
 /// the spill the plan decided, on the allocation's own error and never a budget poll. Returns the
@@ -3692,6 +3732,9 @@ pub(crate) unsafe fn allocate_spilling(
         made
     };
     // The frees done before the first call: one that ends after it gives this call its second.
+    if class == MemoryClass::Private {
+        trim_before_allocation(core, info);
+    }
     let done = core.pool.frees_done();
     let mut result = call(info, false);
     if result.as_ref().is_err_and(|error| short(class, error)) {

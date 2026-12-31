@@ -973,26 +973,50 @@ fn rewrite_counts(stop: &RewriteStop) {
     stop.changed.notify_all();
 }
 
+// The PCI region includes the control rings, framebuffer, cursor and
+// desktop working space. Add sparse address space for the whole local heap,
+// never a snapshot of free VRAM. GPU memory is still allocated by Vulkan
+// on demand. The upper limit leaves room in ikernel's 96 GiB guest VA.
+fn socket_region_bytes(heap: Option<u64>) -> u64 {
+    const MIB: u64 = 1 << 20;
+    const MAX: u64 = 32 << 30;
+    let base = reims_vgpu_graphics::REGION_SIZE;
+    let extra = heap.unwrap_or(0).min(MAX - base);
+    base + extra.div_ceil(MIB) * MIB
+}
+
+#[test]
+fn sparse_socket_reserves_device_space_without_moving_the_pci_bar() {
+    const GIB: u64 = 1 << 30;
+    assert_eq!(socket_region_bytes(None), GIB);
+    assert_eq!(socket_region_bytes(Some(8 * GIB)), 9 * GIB);
+    assert_eq!(socket_region_bytes(Some(8 * GIB + 1)), 9 * GIB + (1 << 20));
+    assert_eq!(socket_region_bytes(Some(u64::MAX)), 32 * GIB);
+    assert_eq!(reims_vgpu_graphics::REGION_SIZE, GIB);
+}
+
 impl<P: ApiPlatform> GraphicsDevice<P> {
     /// A device whose window draws on `platform`. [`Error::HostResources`] where the host
     /// refuses the region's memory, a pipe or a thread, or has no GPU device the platform can use
     /// (none, or one its driver refused).
     pub fn with_platform(platform: Arc<P>, config: GraphicsConfig) -> Result<Self, Error> {
+        Self::open_platform(platform, config, false)
+    }
+
+    /// Tuxintosh maps individual grants through a Linux socket, with no PCI
+    /// BAR or display tail. Keep the existing PCI constructors unchanged.
+    pub fn with_socket_platform(platform: Arc<P>, config: GraphicsConfig) -> Result<Self, Error> {
+        if config.connected_displays.is_some() || config.window.is_some() || config.pool.is_some() {
+            return Err(Error::InvalidArgument);
+        }
+        Self::open_platform(platform, config, true)
+    }
+
+    fn open_platform(platform: Arc<P>, config: GraphicsConfig, socket: bool) -> Result<Self, Error> {
         entry::run(|_| {
             let count = display_count(&config)?;
             let pool_host = pool_host(&config)?;
             let pool_host_memory = config.pool_host_memory;
-            let size = usize::try_from(reims_vgpu_graphics::REGION_SIZE)
-                .map_err(|_| Error::HostResources)?;
-            // A device with a connected state has the scanouts' tail past BAR 2: BAR 5.
-            let tail = match config.connected_displays {
-                Some(_) => usize::try_from(RGFX_SCANOUTS_SPAN).map_err(|_| Error::HostResources)?,
-                None => 0,
-            };
-            let region = (platform.graphics_region(size, tail))
-                .or_else(|| Region::with_tail(size, tail))
-                .ok_or(Error::HostResources)?;
-            let region = Arc::new(region);
             // The guest's RAM, as much of it as the host maps: the working set a GPU that shares
             // the CPU's memory answers follows it (`device_info`'s `lane_working_set`), it bounds
             // the pool's range, whose blocks are the host's RAM, and it bounds the host memory
@@ -1010,6 +1034,22 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             let clock = Arc::clone(&platform);
             let pool = CompilePool::new(Box::new(move || clock.clock().now_mono()));
             let identity = gpu_device.identity_caps();
+            let bytes = if socket {
+                socket_region_bytes(identity.sizes.recommended_max_working_set_size)
+            } else {
+                reims_vgpu_graphics::REGION_SIZE
+            };
+            let size = usize::try_from(bytes)
+                .map_err(|_| Error::HostResources)?;
+            // A device with a connected state has the scanouts' tail past BAR 2: BAR 5.
+            let tail = match config.connected_displays {
+                Some(_) => usize::try_from(RGFX_SCANOUTS_SPAN).map_err(|_| Error::HostResources)?,
+                None => 0,
+            };
+            let region = (platform.graphics_region(size, tail))
+                .or_else(|| Region::with_tail(size, tail))
+                .ok_or(Error::HostResources)?;
+            let region = Arc::new(region);
             // The GPU's memory heaps, summed, which size the guest's Shared pool's range below,
             // at most the guest's RAM.
             let memory_heaps = gpu_device.memory_heaps_total();

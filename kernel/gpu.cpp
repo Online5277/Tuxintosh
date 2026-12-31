@@ -159,7 +159,7 @@ void give_back() {
 }
 
 // Takes the device of a record's bytes. `from` names where they came from, for the log.
-bool adopt(const char* from, const std::vector<uint8_t>& bytes) {
+bool adopt(const char* from, const std::vector<uint8_t>& bytes, bool live = false) {
   Record r{};
   bool ok = bytes.size() >= sizeof r;
   if (ok) {
@@ -177,8 +177,15 @@ bool adopt(const char* from, const std::vector<uint8_t>& bytes) {
          kRgfxWireVersion);
     return false;
   }
-  if (r.region_size < kRgfxAllocationsOffset || (r.region_size & (r.region_size - 1)) != 0 ||
-      r.region_size > (4ull << 30)) {
+  // The live Linux socket maps sparse, MiB-aligned grants. Only a
+  // recorded PCI device requires a power-of-two BAR of at most 4 GiB.
+  const bool pci = r.region_size <= (4ull << 30) && !(r.region_size & (r.region_size - 1));
+  bool sparse = false;
+#ifdef __x86_64__
+  sparse = live && r.region_size >= (1ull << 30) &&
+           r.region_size <= (32ull << 30) && !(r.region_size & ((1ull << 20) - 1));
+#endif
+  if (r.region_size < kRgfxAllocationsOffset || (!pci && !sparse)) {
     logf("ikernel: %s: a region of %llu bytes", from, (unsigned long long)r.region_size);
     return false;
   }
@@ -519,7 +526,12 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
   if (generation != g_generation) return kIOReturnNotOpen;
   if (selector == kRgfxSelOpenContext) {
     // The window: the region's size of this process's addresses, nothing of it mapped yet.
-    if (!g_window) g_window = vm::allocate(g_record.region_size);
+    // Keep large socket reservations above the application's ordinary
+    // heap and the remote mapping arena. Only live grants map real pages.
+    if (!g_window) {
+      const auto hint = g_record.region_size > (1ull << 30) ? vm::kHeapRangeHi : vm::kAllocHint;
+      g_window = vm::allocate(g_record.region_size, hint);
+    }
     if (!g_window) return kIOReturnNoMemory;
     if (out.size() > 4) {
       out[3] = g_window;
@@ -577,7 +589,7 @@ bool use_host(const char* socket_path) {
   rq.op = gpulink::kHello;
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
-  const bool ok = exchange(fd, rq, nullptr, rp, bytes) && rp.result == 0 && adopt(socket_path, bytes);
+  const bool ok = exchange(fd, rq, nullptr, rp, bytes) && rp.result == 0 && adopt(socket_path, bytes, true);
   ::close(fd);
   if (!ok) {
     logf("ikernel: --gpu %s: the host gave no device", socket_path);

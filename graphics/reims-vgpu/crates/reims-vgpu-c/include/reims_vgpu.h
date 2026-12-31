@@ -870,6 +870,11 @@ bool rvg_android_replace_native_window(void *a_native_window);
 RvgStatus rvg_graphics_device_create(const RvgGraphicsDeviceConfig *config,
                                      RvgGraphicsDevice **device);
 
+// Tuxintosh's headless socket device. The same ownership and safety rules
+// apply. Its 64-bit sparse region must never be exposed as a PCI BAR.
+RvgStatus rvg_graphics_device_create_socket(const RvgGraphicsDeviceConfig *config,
+                                            RvgGraphicsDevice **device);
+
 // The host mapped the pool's piece at `physical_address` that pool_add asked for: the guest's
 // address space has it from now on. RVG_ERR_INVALID_ARGUMENT for a device without a pool, an
 // address the device asked no add at, or one the host said it added already. On any thread, the

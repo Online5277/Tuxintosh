@@ -23,7 +23,7 @@ changes = {
     (23, 25): "// Tuxintosh owns scanout. No native window or Android performance hints.",
     (34, 35): """// Private and discrete Managed storage use Vulkan GPU addresses where supported.
 // Unsupported: pages blocks, the Shared pool, scanouts,""",
-    (97, 97): '#include "RgfxUserClientABI.hpp"\n#include "RgfxPoolBlocks.hpp"',
+    (97, 97): '#include "RgfxUserClientABI.hpp"\n#include "RgfxPoolBlocks.hpp"\n#include "region-blocks.h"',
     (103, 106): '#include "RgfxRegionMapping.hpp"',
     (202, 203): "// Tuxintosh x86_64 uses 4 KiB pages, including the IOSurface state page.\nconstexpr uint64_t kPage = kRgfxProcessPage;",
     (235, 235): "", (240, 240): """bool g_private_blocks = true;  // --no-private-blocks
@@ -41,6 +41,7 @@ constexpr uint64_t address_features(uint64_t offered, bool enable) {
 }""",
     (396, 416): "class Host {\n public:\n  bool start(uint64_t surface_ram_bytes) {",
     (445, 454): "    config.guest_arch = RVG_GUEST_ARCH_X86_64;",
+    (456, 456): "    RvgStatus status = rvg_graphics_device_create_socket(&config, &device_);",
     (455, 455): """    const RvgMemoryRangeFile surface_file{ram_fd_, 0, 0};
     if (ram_size_) {
       config.memory_map = &ram_map;
@@ -119,6 +120,23 @@ constexpr uint64_t address_features(uint64_t offered, bool enable) {
       return;
     }""",
     (1483, 1495): "",
+    (1626, 1636): """    if (!tuxintosh::region::take(free_, bytes, align, offset)) return false;
+    if (!reported_high_block_ && *offset >= (1ull << 32)) {
+      reported_high_block_ = true;
+      say("first shared grant above 4 GiB in %llu MiB region", (unsigned long long)(size_ >> 20));
+    }
+    return true;""",
+    (1663, 1675): "    tuxintosh::region::release(free_, offset, bytes);",
+    (1882, 1882): """              uint64_t available = 0, largest = 0;
+              for (const auto& range : free_) {
+                available += range.second;
+                largest = std::max(largest, range.second);
+              }
+              say("context %u: no room for a block of %llu bytes (free %llu, largest %llu, alignment %llu)",
+                  c.context, (unsigned long long)bytes, (unsigned long long)available,
+                  (unsigned long long)largest, (unsigned long long)align);""",
+    (3862, 3862): """  tuxintosh::region::Ranges free_;
+  bool reported_high_block_ = false;  // guarded by blocks_lock_""",
     (1794, 1794): """                 kRgfxKextFeatureDeferredAnswers |
                  (word & RGFX_FEATURE_PRIVATE_BLOCKS ? uint64_t{kRgfxKextFeaturePrivateBlocks} : 0) |""",
     (1841, 1841): """      case kRgfxAccelMethodPrivateTake:
