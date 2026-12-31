@@ -29,7 +29,7 @@ The [readiness score](docs/desktop-readiness.md) estimates how usable Tuxintosh 
 
 ## What's new
 
-- **[Graphics 18](docs/desktop-debugging.md#checking-the-display-transport).** On supported NVIDIA systems, the primary 1080p display can keep completed Mac frames on the GPU. In two one-minute synthetic Vulkan runs on an RTX 2070, a Linux app in a Mac window averaged 125.46 FPS, up from 111.81 FPS in Graphics 17. The same workload ran at 138.33 FPS directly in GNOME.
+- **[Graphics 18](docs/desktop-debugging.md#checking-the-display-transport).** The 72 Hz NVIDIA display now defaults to GLX under XWayland to prevent a black screen while keeping GPU acceleration. In a one-minute 1080p synthetic Vulkan test on an RTX 2070, a Linux app in a visible Mac window averaged 123.29 FPS, compared with 138.33 FPS directly in GNOME.
 - **Linux games.** Camera locks hide the Mac pointer and confined menus move it again. Linux windows now wait for GPU completion off the Mac input thread. The launcher also requests [extra CPU time under contention and soft memory protection](desktop/README.md#memory-under-load) for the desktop.
 - **Brave startup.** If Brave stays in the Dock without opening a window, try the [optional startup workaround](desktop/guest/README.md#brave-startup). It covers a stalled Apple token service on matching Intel Tahoe installations.
 - **A separate login.** The session checks the display layout before each boot. It can use two equal-sized displays side by side. Safe mode starts with one display and software graphics. Use **Ctrl + Alt + Delete → Log out** to leave the session.

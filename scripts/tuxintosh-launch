@@ -660,10 +660,15 @@ def bridge_feedback(panel, manager, portal_dir):
     return manager
 
 
-def prefer_panel_egl(env):
-    """Probe the real XCB desktop GL path before committing the panel to EGL."""
-    if ("QT_XCB_GL_INTEGRATION" in env or env.get("TUX_PANEL_HOST_IMMEDIATE") != "1"
-            or env.get("TUX_PANEL_EGL", "1") != "1"):
+def configure_panel_gl(env):
+    """Choose the Qt presentation backend for paced NVIDIA XWayland panels."""
+    if "QT_XCB_GL_INTEGRATION" in env or env.get("TUX_PANEL_HOST_IMMEDIATE") != "1":
+        return
+    # On NVIDIA, an offscreen EGL context can pass the probe and still
+    # present an entirely black XWayland window. Prefer GLX for both
+    # launch modes. Leave explicit Qt choices and the GPU host alone.
+    if env.get("TUX_PANEL_EGL", "0") != "1":
+        env["QT_XCB_GL_INTEGRATION"] = "xcb_glx"
         return
     # The Vulkan device can differ from Qt's renderer on hybrid systems.
     # Qt cannot retry another integration after creating QApplication.
@@ -938,7 +943,7 @@ def run_desktop(args, monitor, lock, previous):
             env.setdefault("TUX_PANEL_HOST_IMMEDIATE", "1")
             if env["TUX_PANEL_HOST_IMMEDIATE"] == "1":
                 env.setdefault("__GL_SYNC_TO_VBLANK", "0")
-            prefer_panel_egl(env)
+            configure_panel_gl(env)
         if closing:
             return 1
         window = subprocess.Popen(cmd, env=env)

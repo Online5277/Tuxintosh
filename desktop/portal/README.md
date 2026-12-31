@@ -105,7 +105,7 @@ The [Linux catalog](../index/README.md#keeping-the-desktop-responsive) reduces b
 
 ### Graphics 14
 
-The 72 Hz NVIDIA panel under XWayland now tries EGL when immediate presentation is enabled. A separate instance of the Qt host checks for an NVIDIA desktop OpenGL 3.3 context through EGL on an offscreen surface. It exits before starting a Mac. A failed check or two-second timeout leaves Qt's normal selection in place. The preference applies to the host panel only. Linux apps retain their own renderers and the Mac compositor still owns their windows. Set `TUX_PANEL_EGL=0` to skip this check. An explicit `QT_XCB_GL_INTEGRATION` always wins.
+The 72 Hz NVIDIA panel under XWayland uses GLX by default for immediate presentation in both the application and login session. Some NVIDIA configurations pass an offscreen EGL check but show a black desktop. This choice applies only to the Qt panel. Linux apps retain their own renderers and the Mac compositor still owns their windows. Set `TUX_PANEL_EGL=1` to try the experimental EGL path after a successful offscreen check. An explicit `QT_XCB_GL_INTEGRATION` takes precedence.
 
 The Linux indexer also watches CPU stalls within its own desktop scope when available. It checks at most four times a second during active work. Two consecutive samples with at least 2% full CPU stalls or one sample with at least 4% trigger shorter background slices and the existing interruptible delays. Queued home directories keep their normal slice. Pending file changes wake the worker. Large directories or document extraction may still take longer than one slice. Quiet intervals restore normal speed automatically. Set `TUX_INDEX_CPU=0` to retain only the memory and storage checks.
 

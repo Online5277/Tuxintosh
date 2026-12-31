@@ -66,6 +66,8 @@ The session program `guest/session/session.c` does these steps, in this order:
 
 ## Checking the display transport
 
+If Finder and WindowServer are running but the window stays black, check the panel's presentation backend. The NVIDIA XWayland launchers default to `xcb_glx` at 72 Hz. Remove any forced `QT_XCB_GL_INTEGRATION=xcb_egl` or `TUX_PANEL_EGL=1` for the next launch. GLX retains GPU frame import and Metal acceleration. A successful offscreen EGL check, a live panel link and swap counts alone cannot confirm a visible desktop. Check the actual window after startup and again after the desktop is idle.
+
 On the 72 Hz NVIDIA XWayland path, look for `Tuxintosh display GPU import active` in the shell and `gpu-host: panel: first GPU copy completed` in the GPU host. For a primary 1920 × 1080 display at 1×, `Tuxintosh direct texel fetch active` means the panel shader reads the imported buffer directly. These lines confirm the first successful frame. Individual frames can still use the CPU path.
 
 The kernel requests a GPU copy of the exact completed BGRA8 IOSurface on the primary head. Reims checks the surface, generation and outstanding writers, copies the texture into one of two dedicated buffers and waits for completion before exporting a file descriptor. The shell checks its device and allocation and fences the GL read before returning the slot. On a scaled view it can transfer the buffer into a texture for filtering. The second monitor keeps the existing display transport. Apps, screenshots and other CPU readers keep access to the original surface.

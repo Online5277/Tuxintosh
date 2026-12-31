@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 
 launch = runpy.run_path(str(Path(__file__).resolve().parents[2]/"scripts/tuxintosh-launch"))
-prefer = launch["prefer_panel_egl"]
+prefer = launch["configure_panel_gl"]
 
 
 class PanelEgl(unittest.TestCase):
@@ -41,11 +41,25 @@ class PanelEgl(unittest.TestCase):
                 env = window.call_args.kwargs["env"]
                 self.assertNotIn("TUX_PANEL_TIMING_SOCKET", env)
                 for key, value in (("TUX_PANEL_SHARED", "1"), ("TUX_PANEL_PAIR", "1"), ("TUX_PANEL_HOST_IMMEDIATE", "1"), ("__GL_SYNC_TO_VBLANK", "0"),
-                                   ("QT_XCB_GL_INTEGRATION", "xcb_egl")):
+                                   ("TUX_PANEL_GPU", "1"), ("TUX_PANEL_FLUSH", "1"),
+                                   ("QT_XCB_GL_INTEGRATION", "xcb_glx")):
                     self.assertEqual(env.get(key), value if mode == "accelerated" else None)
 
+    def test_application_and_login_default_to_glx_even_if_egl_probe_would_pass(self):
+        for platform in ("xcb", "xcb;wayland"):
+            for value in (None, "0"):
+                env = {"TUX_PANEL_HOST_IMMEDIATE": "1", "QT_QPA_PLATFORM": platform}
+                if value is not None:
+                    env["TUX_PANEL_EGL"] = value
+                with self.subTest(platform=platform, value=value), patch.object(subprocess, "run") as run:
+                    run.return_value.returncode = 0
+                    prefer(env)
+                    run.assert_not_called()
+                    self.assertEqual(env["QT_XCB_GL_INTEGRATION"], "xcb_glx")
+
     def test_select_only_for_the_panel_on_success(self):
-        env = {"TUX_PANEL_HOST_IMMEDIATE": "1", "QT_QPA_PLATFORM": "xcb;wayland"}
+        env = {"TUX_PANEL_HOST_IMMEDIATE": "1", "QT_QPA_PLATFORM": "xcb;wayland",
+               "TUX_PANEL_EGL": "1"}
         with patch.object(subprocess, "run") as run:
             run.return_value.returncode = 0
             prefer(env)
@@ -59,7 +73,7 @@ class PanelEgl(unittest.TestCase):
 
     def test_preserve_overrides(self):
         for option in ({"QT_XCB_GL_INTEGRATION": "xcb_glx"}, {"QT_XCB_GL_INTEGRATION": ""},
-                       {"TUX_PANEL_HOST_IMMEDIATE": "0"}, {"TUX_PANEL_EGL": "0"}):
+                       {"TUX_PANEL_HOST_IMMEDIATE": "0"}, {"QT_XCB_GL_INTEGRATION": "xcb_egl"}):
             env = {"TUX_PANEL_HOST_IMMEDIATE": "1", **option}
             before = env.copy()
             with patch.object(subprocess, "run") as run:
@@ -69,7 +83,7 @@ class PanelEgl(unittest.TestCase):
 
     def test_failed_probe_keeps_default_driver(self):
         for failure in (1, -6, OSError(), subprocess.TimeoutExpired("probe", 2)):
-            env = {"TUX_PANEL_HOST_IMMEDIATE": "1"}
+            env = {"TUX_PANEL_HOST_IMMEDIATE": "1", "TUX_PANEL_EGL": "1"}
             with patch.object(subprocess, "run") as run:
                 if isinstance(failure, int):
                     run.return_value.returncode = failure
