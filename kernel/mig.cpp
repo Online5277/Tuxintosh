@@ -1313,6 +1313,20 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.spec(sp);
       return 0;
     }
+    case gen::MIG_mach_vm_read_overwrite: {
+      // The caller supplies both buffers. Unlike mach_vm_read the reply
+      // contains only the 64-bit byte count, never an out-of-line mapping.
+      if (kind != Kobj::kTask || rq.kobj_data != static_cast<uint64_t>(ipc::current_task()) ||
+          (rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.nports || rq.size != 56 || rq.data_size != 24) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      const uint64_t src = arg<uint64_t>(rq, 0), size = arg<uint64_t>(rq, 8), dst = arg<uint64_t>(rq, 16);
+      // Reuse the guest copy path for range checks, overlap and protection faults.
+      const int kr = memobj::vm_copy(src, size, dst);
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &size, sizeof size);
+      return 0;
+    }
     case gen::MIG_mach_vm_copy: {
       // (source_address, size, dest_address), in the caller's own address space
       uint64_t src = arg<uint64_t>(rq, 0), size = arg<uint64_t>(rq, 8), dst = arg<uint64_t>(rq, 16);
