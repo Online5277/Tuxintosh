@@ -44,7 +44,7 @@ The [readiness score](docs/desktop-readiness.md) estimates how usable Tuxintosh 
 | [Linux windows](desktop/portal/) | Wayland and X11 apps appear in individual Mac windows. The bridge supports GPU buffer sharing, resizing, focus, relative mouse input and scrolling on both axes, even with the pointer still. |
 | [Spotlight](desktop/guest/) | Apple's search panel can launch Linux apps and find Mac and Linux files. A switch controls Linux file indexing. |
 | [Finder](desktop/volume/) | Browse your Linux home, copy and rename files, duplicate items and use Trash and Undo. Finder Services include opening a directory in Kitty. |
-| [Graphics](graphics/) | Metal-to-Vulkan translation and GPU compositing. The launcher detects the active display size and refresh rate within the virtual display's clock limits. |
+| [Graphics](graphics/) | Metal-to-Vulkan translation and GPU compositing. The launcher prefers the fastest refresh rate at native resolution. Explicit display settings take priority. |
 | [Screen recording and sharing](desktop/guest/README.md#real-time-h264) | Apple’s screenshot toolbar saved a movie with moving video. Compatible apps share an H.264 startup fix. Remote playback depends on the app and network. |
 | [Mouse capture](shell/RelativeInput.cpp) | Automatic capture follows Linux pointer speed and lets native Mac apps lock and recenter the cursor. The input queue retries missed notifications and combines motion during bursts. |
 | [ZIP extraction](tests/intel_zip.sh) | The Mac extractor can restore file and folder timestamps without failing on unused bytes in Darwin's timestamp fields. The fix preserves existing permission checks. |
@@ -125,7 +125,7 @@ Reopen **Tuxintosh**. Try **Command–Space** to search or **Command–Shift–G
 
 With the desktop components installed, use **Command–Shift–3** for a screenshot, **Command–Shift–4** to select an area or window and **Command–Shift–5** to open Apple's toolbar for screenshots and recording. Add **Control** to 3 or 4 to copy the image. Command is the Super key. If you released capture, tap **F6** to re-enable it first. The toolbar still asks you to choose what to record.
 
-The clipboard setting shares text, HTML, RTF, images and local file selections between Linux and macOS while the desktop is running. See [clipboard support and limits](desktop/README.md#clipboard).
+The clipboard setting shares text, HTML, RTF, images and local file selections between Linux and macOS while the desktop is running. See [clipboard support and limits](desktop/README.md#clipboard). Linux apps in Mac windows also support [focused shortcuts and right-click menus](desktop/portal/README.md#rendering-and-input).
 
 **File edits are live.** Guest applications can change files that the Linux projection exposes under your account. Start with `TUX_LINUX_FILES=0 ./scripts/tuxintosh-launch` to use Linux apps without mounting the Linux filesystem. Use `TUX_DESKTOP=0` to skip the host application bridge as well.
 

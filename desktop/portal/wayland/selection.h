@@ -20,6 +20,34 @@ class SelectionBridge final:public QObject {
     QByteArray bytes;
     uint32_t target=0,token=0,format=0,sent=0;
     uint64_t generation=0;
+    bool menuOpen=false,requested=false;
+    std::vector<int> waiting;
+    // A menu advertises a type, never clipboard bytes. A zero-length
+    // reverse record asks the still-focused Mac window for that type.
+    bool requestMenuData(){
+        int fd=openat(dir,"clip-out",O_CLOEXEC|O_NOFOLLOW|O_WRONLY|O_NONBLOCK);
+        if(fd<0)return false;
+        struct stat st{};
+        ClipPacket packet{};
+        packet.surface=target;packet.token=token;
+        const bool ok=!fstat(fd,&st) && S_ISFIFO(st.st_mode) && st.st_uid==getuid() &&
+                      write(fd,&packet,sizeof packet)==sizeof packet;
+        close(fd);
+        return ok;
+    }
+    // Notify the previous source before replacing its selection. In particular
+    // Xwayland keeps serving its old owner until it gets a cancelled event.
+    // Track the resource lifetime only. No payload or MIME data is retained.
+    struct Owner : wl_listener {
+        wl_resource *source=nullptr;
+        Owner(){notify=[](wl_listener *l,void*){static_cast<Owner*>(l)->reset();};}
+        void reset(wl_resource *next=nullptr){
+            if(source)wl_list_remove(&link);
+            source=next;
+            if(source)wl_resource_add_destroy_listener(source,this);
+        }
+        ~Owner(){reset();}
+    } owner;
     struct Incoming {
         uint32_t id=0,token=0,kind=0,total=0;
         QByteArray data;
@@ -30,7 +58,7 @@ class SelectionBridge final:public QObject {
     static uint32_t kind(const QByteArray &mime){
         if(mime=="text/uri-list")return ClipFiles;
         if(mime=="image/png")return ClipPNG;
-        return mime=="text/plain" || mime.toLower()=="text/plain;charset=utf-8"?ClipText:0;
+        return mime=="UTF8_STRING" || mime=="text/plain" || mime.toLower()=="text/plain;charset=utf-8"?ClipText:0;
     }
     static bool valid(uint32_t type,const QByteArray &data){
         if(data.isEmpty() || data.size()>clipLimit(type))return false;
@@ -65,6 +93,8 @@ class SelectionBridge final:public QObject {
         // one blocking write for the entire PNG or selection.
         int fds[2];if(pipe2(fds,O_CLOEXEC))return;
         if(fcntl(fds[0],F_SETFL,O_NONBLOCK)<0){close(fds[0]);close(fds[1]);return;}
+        // A Copy from the menu supersedes its Paste offer immediately.
+        if(self->menuOpen)self->revokeOffer();
         self->format=kind(it->second);self->copyRead=fds[0];self->deadline.start(30000);
         self->reader=new QSocketNotifier(fds[0],QSocketNotifier::Read,self);
         connect(self->reader,&QSocketNotifier::activated,self,[self]{self->readCopy();});
@@ -134,15 +164,34 @@ class SelectionBridge final:public QObject {
         auto *self=offer->bridge.data();
         struct stat st{};
         if(!self || self->generation!=offer->generation || !self->focus ||
-           self->focus->waylandClient()!=client || self->format!=kind(mime) || self->streams.size()>=4 ||
+           self->focus->waylandClient()!=client || self->format!=kind(mime) || self->streams.size()+self->waiting.size()>=4 ||
            fstat(fd,&st) || (!S_ISFIFO(st.st_mode) && !S_ISSOCK(st.st_mode)) ||
            fcntl(fd,F_SETFL,O_NONBLOCK)<0){
             close(fd);return;
         }
-        auto *w=new QSocketNotifier(fd,QSocketNotifier::Write,self);
-        self->streams.emplace(fd,Stream{w,0});
-        connect(w,&QSocketNotifier::activated,self,[self,fd]{self->writeOffer(fd);});
-        self->writeOffer(fd);
+        if(self->menuOpen && self->bytes.isEmpty()){
+            self->waiting.push_back(fd);
+            if(!self->requested){
+                self->requested=true;
+                if(!self->requestMenuData())self->cancel();
+            }
+            return;
+        }
+        self->startStream(fd);
+    }
+    void startStream(int fd){
+        auto *w=new QSocketNotifier(fd,QSocketNotifier::Write,this);
+        streams.emplace(fd,Stream{w,0});
+        connect(w,&QSocketNotifier::activated,this,[this,fd]{writeOffer(fd);});
+        writeOffer(fd);
+    }
+    void revokeOffer(){
+        ++generation;
+        menuOpen=requested=false;
+        for(int fd:waiting)close(fd);
+        waiting.clear();
+        for(auto& [key,o]:streams){int fd=key;retire(o.notifier,fd);}
+        streams.clear();bytes.clear();
     }
     bool offerToFocus(){
         static const struct wl_data_offer_interface impl{
@@ -157,6 +206,11 @@ class SelectionBridge final:public QObject {
             if(v.size()<8 && !strcmp(wl_resource_get_class(r),"wl_data_device"))v.push_back(r);
             return WL_ITERATOR_CONTINUE;
         },&devices);
+        if(!devices.empty() && owner.source && wl_resource_get_client(owner.source)==client){
+            auto *previous=owner.source;
+            owner.reset();
+            wl_data_source_send_cancelled(previous);
+        }
         for(auto *dev:devices){
             auto *r=wl_resource_create(client,&wl_data_offer_interface,wl_resource_get_version(dev),0);
             if(!r){wl_client_post_no_memory(client);return false;}
@@ -171,6 +225,16 @@ class SelectionBridge final:public QObject {
         return !devices.empty();
     }
 public:
+    void observeOwner(wl_protocol_logger_type dir,const wl_protocol_logger_message *msg){
+        if(dir==WL_PROTOCOL_LOGGER_REQUEST && msg->arguments_count==2 &&
+           !strcmp(wl_resource_get_class(msg->resource),"wl_data_device") &&
+           !strcmp(msg->message->name,"set_selection")){
+            auto *src=reinterpret_cast<wl_resource*>(msg->arguments[0].o);
+            if(!src || (!strcmp(wl_resource_get_class(src),"wl_data_source") &&
+                        wl_resource_get_client(src)==wl_resource_get_client(msg->resource)))owner.reset(src);
+        }else if(dir==WL_PROTOCOL_LOGGER_EVENT && msg->resource==owner.source &&
+                 !strcmp(msg->message->name,"cancelled"))owner.reset();
+    }
     void setup(int input){
         dir=input;
         ownsIn=!mkfifoat(dir,"clip-in",0600);
@@ -192,17 +256,40 @@ public:
         connect(&arrival,&QTimer::timeout,this,[this]{incoming={};});
     }
     void cancel(){
-        ++generation;
+        revokeOffer();
         if(gesture){wl_protocol_logger_destroy(gesture);gesture=nullptr;}
         retire(reader,copyRead);retire(writer,copyOut);
-        for(auto& [key,o]:streams){int fd=key;retire(o.notifier,fd);}
-        streams.clear();offered.clear();bytes.clear();sent=format=0;focus=nullptr;deadline.stop();
+        offered.clear();sent=format=0;focus=nullptr;deadline.stop();
         arrival.stop();incoming={};
     }
     void arm(QWaylandSurface* surface,uint32_t id,uint32_t nonce){
         cancel();if(!ownsOut || !surface || !nonce)return;
         target=id;token=nonce;focus=surface;deadline.start(2000);
         gesture=wl_display_add_protocol_logger(surface->compositor()->display(),selectionRequest,this);
+    }
+    void menu(QWaylandSurface* surface,uint32_t id,uint32_t nonce,uint32_t type){
+        if(type && !clipLimit(type))return;
+        arm(surface,id,nonce);
+        if(!focus)return;
+        deadline.start(10000);
+        menuOpen=true;
+        format=type;
+        if(format)offerToFocus();
+    }
+    void revoke(uint32_t id,uint32_t nonce){
+        if(menuOpen && target==id && token==nonce)cancel();
+    }
+    void deliver(uint32_t id,uint32_t nonce){
+        if(!menuOpen || !requested || !focus || target!=id || token!=nonce || waiting.empty())return;
+        drain();
+        if(incoming.id!=id || incoming.token!=token || incoming.kind!=format ||
+           incoming.data.size()!=incoming.total){cancel();return;}
+        bytes=std::move(incoming.data);
+        incoming={};arrival.stop();
+        if(format==ClipFiles)bytes=macToHostUrls(bytes);
+        if(!valid(format,bytes)){cancel();return;}
+        for(int fd:waiting)startStream(fd);
+        waiting.clear();
     }
     bool paste(QWaylandSurface* surface,uint32_t id,uint32_t nonce){
         if(in<0 || !surface || !nonce)return false;

@@ -418,7 +418,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     if(code==47){
         if(!pasteText(_key))NSBeep();
     }else{
-        if(!beginCopy(_key)){
+        if(!beginCopy(_key,NO)){
             NSBeep();
             for(unsigned k=54;k<=55;++k)if(mods[k])input(_key,"key %d 1",codes[k]);
             return;
@@ -440,7 +440,17 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {(void)event; return YES;}
 - (void)keyDown:(NSEvent *)e {
     [self syncModifiers:e.modifierFlags edge:0];
-    if(e.keyCode<128 && codes[e.keyCode] && !e.isARepeat)input(_key,"key %d 1",codes[e.keyCode]);
+    if(e.keyCode>=128 || !codes[e.keyCode] || e.isARepeat)return;
+    int code=codes[e.keyCode];
+    NSEventModifierFlags editFlags=NSEventModifierFlagControl | (terminal?NSEventModifierFlagShift:0);
+    NSEventModifierFlags mask=NSEventModifierFlagCommand|NSEventModifierFlagControl|
+        NSEventModifierFlagOption|NSEventModifierFlagShift;
+    // Keep Control-C as SIGINT in terminals and pass raw controls to games.
+    if(!self.grabbed && !_popup && !_subsurface && _shell.keyWindow && NSApp.active &&
+       (e.modifierFlags&mask)==editFlags && (code==46 || code==47 || (code==45 && !terminal))){
+        [self editShortcut:code];return;
+    }
+    input(_key,"key %d 1",code);
 }
 - (void)keyUp:(NSEvent *)e {
     if(e.keyCode<128 && codes[e.keyCode])input(_key,"key %d 0",codes[e.keyCode]);
@@ -487,7 +497,11 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
 - (void)cursorUpdate:(NSEvent *)e {(void)e;[(self.pointerShape ?: NSCursor.arrowCursor) set];}
 - (void)mouseEntered:(NSEvent *)e {[self mouseMoved:e];}
 - (void)mouseExited:(NSEvent *)e {(void)e;input(_key,"leave");}
-- (void)rightMouseDown:(NSEvent *)e {[self button:e down:1];}
+- (void)rightMouseDown:(NSEvent *)e {
+    if(!self.grabbed && !_popup && !_subsurface && NSApp.active && _shell.keyWindow)
+        beginCopy(_key,YES);
+    [self button:e down:1];
+}
 - (void)rightMouseUp:(NSEvent *)e {[self button:e down:0];}
 - (void)otherMouseDown:(NSEvent *)e {[self button:e down:1];}
 - (void)otherMouseUp:(NSEvent *)e {[self button:e down:0];}

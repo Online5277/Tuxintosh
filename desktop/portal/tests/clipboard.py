@@ -28,7 +28,7 @@ def receive(fd,kind,expected):
         result.extend(data[16:16+min(4080,len(expected)-len(result))])
     assert result==expected
 
-def trial(kind,mime):
+def trial(kind,mime,menu):
     with tempfile.TemporaryDirectory(prefix='clip-lab-') as tmp:
         rt=Path(tmp)
         env=dict(PATH=os.environ['PATH'],HOME=tmp,XDG_RUNTIME_DIR=tmp,TUXINTOSH_SHM_ONLY='1',
@@ -64,7 +64,8 @@ def trial(kind,mime):
             with (rt/'input/events').open('wb',buffering=0) as ipc:
                 outgoing=os.open(rt/'input/clip-out',os.O_RDONLY|os.O_NONBLOCK)
                 key=45 if kind==2 else 46
-                ipc.write(f'1 focus 1\n1 copy 702\n1 key 29 1\n1 key {key} 1\n1 key {key} 0\n1 key 29 0\n'.encode())
+                arm='menu 702 0' if menu else 'copy 702'
+                ipc.write(f'1 focus 1\n1 {arm}\n1 key 29 1\n1 key {key} 1\n1 key {key} 0\n1 key 29 0\n'.encode())
                 receive(outgoing,kind,guest)
                 os.close(outgoing)
                 fd=os.open(rt/'input/clip-in',os.O_WRONLY)
@@ -75,9 +76,24 @@ def trial(kind,mime):
                 ipc.write(b'1 paste 837 0\n1 paste 838 0\n')
                 time.sleep(.04)
                 assert b'Received' not in (rt/'win-1.json').read_bytes()
-                send(fd,guest,kind)
+                if menu:
+                    outgoing=os.open(rt/'input/clip-out',os.O_RDWR|os.O_NONBLOCK)
+                    ipc.write(f'1 menu 839 {kind}\n'.encode())
+                    # No data request until the focused app chooses paste.
+                    assert not select.select([outgoing],[],[],.08)[0]
+                    ipc.write(b'1 key 47 1\n1 key 47 0\n')
+                    assert select.select([outgoing],[],[],3)[0]
+                    assert os.read(outgoing,4096)==struct.pack('<III4084x',1,839,0)
+                    os.close(outgoing)
+                    send(fd,guest,kind)
+                    ipc.write(b'1 deliver 838\n')
+                    time.sleep(.04)
+                    assert b'Received' not in (rt/'win-1.json').read_bytes()
+                    ipc.write(b'1 deliver 839\n')
+                else:
+                    send(fd,guest,kind)
+                    ipc.write(b'1 key 125 1\n1 paste 839 0\n1 key 125 0\n')
                 os.close(fd)
-                ipc.write(b'1 key 125 1\n1 paste 839 0\n1 key 125 0\n')
                 wait(lambda:b'Received' in (rt/'win-1.json').read_bytes())
                 # The same app keeps its wl_data_offer handle when it changes focus.
                 # The compositor must refuse a second read after that switch.
@@ -85,11 +101,13 @@ def trial(kind,mime):
                 wait(lambda:b'Revoked' in (rt/'win-2.json').read_bytes())
                 ipc.write(b'2 close\n')
             assert client.wait(timeout=3)==0
-            print('PASS',mime,len(host),'bytes, both directions, malformed input rejected, old offer revoked')
+            print('PASS','menu' if menu else 'shortcut',mime,len(host),'bytes, both directions, malformed input rejected, old offer revoked')
         finally:
             for child in (client,server):
                 if child and child.poll() is None:
                     child.terminate()
                     try:child.wait(2)
                     except subprocess.TimeoutExpired:child.kill();child.wait()
-for i,tag in enumerate(('text/plain;charset=utf-8','image/png','text/uri-list'),1):trial(i,tag)
+if __name__=='__main__':
+    for i,tag in enumerate(('text/plain;charset=utf-8','image/png','text/uri-list'),1):
+        for menu in (False,True):trial(i,tag,menu)

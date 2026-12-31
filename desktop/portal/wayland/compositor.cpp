@@ -363,6 +363,7 @@ struct Portal : QObject {
     bool pointerRebound=false;
     static void inputRequest(void* ptr,wl_protocol_logger_type dir,const wl_protocol_logger_message* msg){
         auto* portal=static_cast<Portal*>(ptr);
+        portal->selection.observeOwner(dir,msg);
         if(dir!=WL_PROTOCOL_LOGGER_REQUEST){
             if(msg->message_opcode==WL_POINTER_ENTER && msg->arguments_count==4 &&
                !strcmp(wl_resource_get_class(msg->resource),"wl_pointer")){
@@ -1106,6 +1107,15 @@ struct Portal : QObject {
                w.dma && w.published && w.seq==w.sent &&
                w.seq==((qint64(n[2])<<16)|n[3]))w.retry=true;
             return;
+        }
+        if(op=="menu" && args.size()==4 && keyboard==w.id && n[2]>0){
+            selection.menu(w.surface,w.id,n[2],n[3]);return;
+        }
+        if(op=="deliver" && args.size()==3 && keyboard==w.id && n[2]>0){
+            selection.deliver(w.id,n[2]);return;
+        }
+        if(op=="revoke" && args.size()==3 && n[2]>0){
+            selection.revoke(w.id,n[2]);return;
         }
         if(op=="copy" && args.size()==3 && keyboard==w.id && n[2]>0){
             selection.arm(w.surface,w.id,n[2]);return;
