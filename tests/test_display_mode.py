@@ -83,6 +83,22 @@ class TestDisplayMode(unittest.TestCase):
             with self.assertRaises(argparse.ArgumentTypeError):
                 launcher.parse_panel_size(bad)
 
+    def test_xwayland_fractional_scaling_prefers_drm_native_size(self):
+        scaled = """Screen 0: minimum 16 x 16, current 1536 x 864, maximum 32767 x 32767
+XWAYLAND0 connected primary 1536x864+0+0
+   1536x864      60.00*+
+"""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            drm = Path(tmp)
+            panel = drm / "card1-eDP-1"
+            panel.mkdir()
+            (panel / "status").write_text("connected\n")
+            (panel / "enabled").write_text("enabled\n")
+            (panel / "modes").write_text("1920x1080\n1280x720\n")
+            with patch.object(launcher.subprocess, "check_output", return_value=scaled):
+                self.assertEqual(launcher.detect_display_mode(None, drm=drm), ("1920x1080", 60))
+
     def test_wallpaper_aerials_excluded_from_metal(self):
         self.assertIn("WallpaperAgent", launcher.GPU_EXCLUDE)
         self.assertIn("WallpaperAerialsExtension", launcher.GPU_EXCLUDE)
@@ -140,6 +156,14 @@ class TestDisplayMode(unittest.TestCase):
             self.assertEqual(launcher._clamp_nice(-9), 0)
         with patch.object(launcher.resource, "getrlimit", return_value=(40, 40)):
             self.assertEqual(launcher._clamp_nice(-9), -9)
+
+    def test_surface_ram_scales_with_vram(self):
+        self.assertEqual(launcher.surface_ram_mb(None), 1024)
+        self.assertEqual(launcher.surface_ram_mb(2048), 1024)
+        self.assertEqual(launcher.surface_ram_mb(8151), 2816)
+        self.assertEqual(launcher.surface_ram_mb(16384), 4096)
+        with patch.dict("os.environ", TUX_SURFACE_RAM_MB="3072"):
+            self.assertEqual(launcher.surface_ram_mb(8151), 3072)
 
 
 if __name__ == "__main__":

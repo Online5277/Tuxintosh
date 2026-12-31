@@ -66,7 +66,57 @@ SCRATCH = STATE / "boot"
 GPU_EXCLUDE = ("WallpaperAgent", "WallpaperAerialsExtension",
                "Codex (Aperitif)", "Codex (Aperitif GPU)",
                "Codex (GPU)", "Codex (Service)")
-SURFACE_MB = 4096
+SURFACE_MB = 1024
+
+
+def surface_ram_mb(vram_mb=None):
+    """Scale gpu-host surface RAM budget with host VRAM (1024..4096 MiB)."""
+    override = os.environ.get("TUX_SURFACE_RAM_MB")
+    if override:
+        try:
+            return max(512, min(8192, int(override)))
+        except ValueError:
+            pass
+    if isinstance(vram_mb, (int, float)) and vram_mb >= 4096:
+        scaled = int((vram_mb * 0.35) // 256) * 256
+        return max(SURFACE_MB, min(4096, scaled))
+    return SURFACE_MB
+
+
+def _apply_priority(nice_target, io_level):
+    """Set CPU nice (clamped to RLIMIT_NICE) and Linux BE I/O priority."""
+    with contextlib.suppress(OSError, ValueError):
+        target = int(nice_target)
+        if target < 0:
+            soft, _ = resource.getrlimit(resource.RLIMIT_NICE)
+            min_nice = 20 - soft if soft > 0 else 0
+            target = max(target, min_nice)
+        os.setpriority(os.PRIO_PROCESS, 0, target)
+    with contextlib.suppress(OSError, AttributeError):
+        libc = c.CDLL("libc.so.6")
+        # Linux x86_64 SYS_ioprio_set=251, IOPRIO_WHO_PROCESS=1, IOPRIO_CLASS_BE=2
+        libc.syscall(251, 1, 0, (2 << 13) | max(0, min(7, int(io_level))))
+
+
+def normalize_priority():
+    """Lift degraded nice (>0) or IDLE I/O class inherited from a display manager."""
+    with contextlib.suppress(OSError):
+        if os.getpriority(os.PRIO_PROCESS, 0) > 0:
+            os.setpriority(os.PRIO_PROCESS, 0, 0)
+    with contextlib.suppress(OSError, AttributeError):
+        libc = c.CDLL("libc.so.6")
+        current = libc.syscall(252, 1, 0)
+        if current >= 0:
+            cls = current >> 13
+            data = current & 0x1fff
+            if cls == 3 or (cls == 2 and data > 4):
+                libc.syscall(251, 1, 0, (2 << 13) | 4)
+
+
+def _priority_preexec(nice_target, io_level):
+    def _setup():
+        _apply_priority(nice_target, io_level)
+    return _setup
 
 def note(msg):
     # An interrupted launcher may no longer have a live output pipe.
@@ -110,7 +160,9 @@ class SpeakerClient:
         while not self.done.is_set():
             start = time.monotonic()
             try:
-                self.process = subprocess.Popen(self.command, stdin=subprocess.DEVNULL)
+                self.process = subprocess.Popen(
+                    self.command, stdin=subprocess.DEVNULL,
+                    preexec_fn=_priority_preexec(-6, 0))
                 while not self.done.wait(1):
                     if self.process.poll() is not None:
                         note(f"Speaker player exited ({self.process.returncode}). Reconnecting.")
@@ -519,7 +571,7 @@ def use_default_heap(selected):
                      "1" if selected["TUX_GPU_VENDOR"] in ("amd", "intel") else "0") == "1"
 
 
-def begin_gpu(addr, verbose, selected, portal_dir=None, lost=None):
+def begin_gpu(addr, verbose, selected, portal_dir=None, lost=None, vram_mb=None):
     home = STATE / "driver"
     home.mkdir(exist_ok=True, mode=0o700)
     env = graphics_environment(os.environ, selected)
@@ -548,7 +600,8 @@ def begin_gpu(addr, verbose, selected, portal_dir=None, lost=None):
                    TUXINTOSH_PORTAL_DIR=str(portal_dir))
         if verbose:
             env["TUXINTOSH_PORTAL_TRACE"] = "1"
-    cmd = [HERE / "bin/gpu-host", *(["-v"] if verbose else []), "--surface-ram", str(SURFACE_MB), addr]
+    cmd = [HERE / "bin/gpu-host", *(["-v"] if verbose else []),
+           "--surface-ram", str(surface_ram_mb(vram_mb)), addr]
     log = STATE / "gpu.log"
     if log.is_file():
         log.replace(STATE / "previous.log")
@@ -794,11 +847,57 @@ def parse_xrandr_mode(output, monitor):
     size = preferred or active
     return (size, panel_rate(round(rates[size]))) if size else (None, None)
 
-def detect_display_mode(monitor):
+def drm_native_size(monitor=None, drm=Path("/sys/class/drm")):
+    """Read the preferred physical panel resolution from DRM sysfs modes."""
+    candidates = []
+    try:
+        for entry in sorted(Path(drm).iterdir()):
+            match = re.fullmatch(r"card[0-9]+-(.+)", entry.name)
+            if not match:
+                continue
+            conn = match[1]
+            short = conn.replace("HDMI-A-", "HDMI-", 1) if re.fullmatch(r"HDMI-A-[0-9]+", conn) else conn
+            try:
+                if (entry / "status").read_text().strip() != "connected":
+                    continue
+                if (entry / "enabled").read_text().strip() != "enabled":
+                    continue
+                modes_text = (entry / "modes").read_text().splitlines()
+            except OSError:
+                continue
+            if not modes_text:
+                continue
+            first = re.fullmatch(r"([0-9]{3,4})x([0-9]{3,4})", modes_text[0].strip())
+            if not first:
+                continue
+            w, h = int(first[1]), int(first[2])
+            if 320 <= w <= 4095 and 320 <= h <= 4095:
+                candidates.append((conn, short, f"{w}x{h}"))
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    if monitor:
+        for conn, short, size in candidates:
+            if monitor in (conn, short):
+                return size
+    return candidates[0][2] if len(candidates) == 1 else None
+
+def detect_display_mode(monitor, *, drm=Path("/sys/class/drm")):
     try:
         output = subprocess.check_output(["/usr/bin/xrandr", "--query"], text=True,
                                          timeout=1, stderr=subprocess.DEVNULL)
-        return parse_xrandr_mode(output, monitor)
+        size, rate = parse_xrandr_mode(output, monitor)
+        # Under Wayland fractional scaling, XWayland advertises scaled virtual
+        # modes (e.g. 1536x864 on a 1920x1080 panel), causing letterboxing and
+        # misaligned input. Prefer the real DRM physical resolution when XWayland
+        # reports an XWAYLAND* output that disagrees with the single active panel.
+        if (os.environ.get("XDG_SESSION_TYPE") == "wayland" and
+                (not monitor or monitor.startswith("XWAYLAND"))):
+            native = drm_native_size(monitor, drm=drm)
+            if native and native != size:
+                size = native
+        return size, rate
     except (OSError, subprocess.SubprocessError, UnicodeError, ValueError):
         return None, None
 
@@ -840,13 +939,7 @@ def mac_heap_defaults(selected):
 
 
 def main():
-    # Undo inherited low-priority nice (for example from a display-manager helper)
-    # so ikernel, WindowServer and audio are not starved.
-    try:
-        if os.getpriority(os.PRIO_PROCESS, 0) > 0:
-            os.setpriority(os.PRIO_PROCESS, 0, 0)
-    except (OSError, TypeError):
-        pass
+    normalize_priority()
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--display-only", action="store_true", help="use the original kernel with host OpenGL display scaling")
@@ -1043,9 +1136,10 @@ def run_desktop(args, monitor, lock, previous):
             if not args.display_only:
                 note(f"{exc}. Using the original display mode.")
     # The outer Wayland compositor owns scanout. Let the paced guest
-    # issue its completed image without waiting on a second XWayland clock.
+    # issue its completed image without waiting on a second XWayland clock
+    # (which otherwise quantizes 60 Hz iGPUs to 30 FPS under double-VSync).
     # Limit this to the Qt client, never the applications or the GPU service.
-    paced_xcb = (selected and selected.get("TUX_GPU_VENDOR") == "nvidia" and
+    paced_xcb = (selected is not None and
                   os.environ.get("XDG_SESSION_TYPE") == "wayland" and
                   os.environ.get("WAYLAND_DISPLAY") and platform.startswith("xcb") and
                   not args.unpaced)
@@ -1108,10 +1202,18 @@ def run_desktop(args, monitor, lock, previous):
                     portal_dir = None
         if selected:
             addr = "@tuxintosh-" + secrets.token_hex(16)
+            vram_mb = None
+            try:
+                pc_probe = runpy.run_path(str(HERE / "bin/pc-inventory.py"))
+                card_probe = pc_probe["video_device"](env=graphics_environment(os.environ, selected))
+                if card_probe:
+                    vram_mb = card_probe[1]
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+                pass
             try:
                 if args.diagnostic:
                     note(f"Vulkan selection: {selected}")
-                host = begin_gpu(addr, args.diagnostic, selected, portal_dir, lost=gpu_lost)
+                host = begin_gpu(addr, args.diagnostic, selected, portal_dir, lost=gpu_lost, vram_mb=vram_mb)
                 ensure_applegva_video(DEFAULT_ROOT)
             except (OSError, RuntimeError) as exc:
                 note(f"{exc}. Using the original display mode.")
@@ -1154,7 +1256,7 @@ def run_desktop(args, monitor, lock, previous):
                          args.rate >= 120 and not args.apps_only)
                 if not args.unpaced and os.environ.get("TUX_EARLY_READBACK", "1" if early else "0") == "1":
                     cmd.append("--kernel-arg=--early-readback")
-                elif (not args.unpaced and args.rate == 72 and
+                elif (not args.unpaced and
                       selected.get("TUX_GPU_VENDOR") == "nvidia" and
                       os.environ.get("TUX_PREPARE_SCANOUT", "1") == "1"):
                     cmd.append("--kernel-arg=--prepare-scanout")
@@ -1312,16 +1414,20 @@ def run_desktop(args, monitor, lock, previous):
             except (OSError, ValueError) as exc:
                 note(f"Apple shortcuts and extended clipboard unavailable: {exc}")
         if paced_xcb and host is not None and not closing:
-            if args.rate == 72:
-                env.setdefault("TUX_PANEL_SHARED", "1")
-                env.setdefault("TUX_PANEL_PAIR", "1")
-            env.setdefault("TUX_PANEL_GPU", "1")
-            if env["TUX_PANEL_GPU"] == "1":
-                env.setdefault("TUX_PANEL_FLUSH", "1")
+            env.setdefault("TUX_PANEL_SHARED", "1")
+            env.setdefault("TUX_PANEL_PAIR", "1")
+            if selected.get("TUX_GPU_VENDOR") == "nvidia":
+                env.setdefault("TUX_PANEL_GPU", "1")
+                if env["TUX_PANEL_GPU"] == "1":
+                    env.setdefault("TUX_PANEL_FLUSH", "1")
             env.setdefault("TUX_PANEL_HOST_IMMEDIATE", "1")
             if env["TUX_PANEL_HOST_IMMEDIATE"] == "1":
-                env.setdefault("__GL_SYNC_TO_VBLANK", "0")
-            configure_panel_gl(env)
+                if selected.get("TUX_GPU_VENDOR") == "nvidia":
+                    env.setdefault("__GL_SYNC_TO_VBLANK", "0")
+                else:
+                    env.setdefault("vblank_mode", "0")
+            if selected.get("TUX_GPU_VENDOR") == "nvidia":
+                configure_panel_gl(env)
         if closing:
             return 1
         window = subprocess.Popen(cmd, env=env)
