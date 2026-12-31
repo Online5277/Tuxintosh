@@ -19,9 +19,9 @@ class PanelEgl(unittest.TestCase):
         gpu = dict(TUX_GPU_VENDOR="nvidia", TUX_GPU_ICD="/fixture.json")
         source = dict(TUX_DESKTOP="0", TUX_PANEL_TIMING_SOCKET="/stale",
                       XDG_SESSION_TYPE="wayland", WAYLAND_DISPLAY="fixture")
-        for mode in ("display-only", "gpu-failed", "accelerated"):
+        for mode in ("display-only", "gpu-failed", "accelerated", "high-refresh"):
             args = SimpleNamespace(display_only=mode == "display-only", software=False, gpu="auto",
-                                   rate=72, unpaced=False, size="1920x1080", diagnostic=False,
+                                   rate=180 if mode == "high-refresh" else 72, unpaced=False, size="1920x1080", diagnostic=False,
                                    secondary=None, apps_only=False)
             start = Mock(side_effect=RuntimeError() if mode == "gpu-failed" else None)
             with (self.subTest(mode=mode), patch.dict(os.environ, source, clear=True),
@@ -43,7 +43,9 @@ class PanelEgl(unittest.TestCase):
                 for key, value in (("TUX_PANEL_SHARED", "1"), ("TUX_PANEL_PAIR", "1"), ("TUX_PANEL_HOST_IMMEDIATE", "1"), ("__GL_SYNC_TO_VBLANK", "0"),
                                    ("TUX_PANEL_GPU", "1"), ("TUX_PANEL_FLUSH", "1"),
                                    ("QT_XCB_GL_INTEGRATION", "xcb_glx")):
-                    self.assertEqual(env.get(key), value if mode == "accelerated" else None)
+                    enabled = mode == "accelerated" or (mode == "high-refresh" and
+                                key not in ("TUX_PANEL_SHARED", "TUX_PANEL_PAIR"))
+                    self.assertEqual(env.get(key), value if enabled else None)
 
     def test_application_and_login_default_to_glx_even_if_egl_probe_would_pass(self):
         for platform in ("xcb", "xcb;wayland"):
