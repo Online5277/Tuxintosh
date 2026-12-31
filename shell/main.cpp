@@ -193,6 +193,8 @@ int main(int argc, char** argv) {
   // the default of the program.
   const Configuration stored = Configuration::load();
   o.setup.folder = installationFolder();
+  o.setup.project = QDir(project).dirName() == QStringLiteral("build")
+      ? QFileInfo(project).absolutePath() : project;
   o.scratch = parser.value(QStringLiteral("scratch"));
   if (real) {
     for (const QString& root : {project + QStringLiteral("/work/root-intel"), o.setup.folder + QStringLiteral("/root")}) {
@@ -303,7 +305,9 @@ int main(int argc, char** argv) {
   // With a real kernel and no system to run, the setup assistant comes first.
   const bool noSystem = real && !QFileInfo::exists(o.root + QStringLiteral("/sbin/launchd")) && o.program == QStringLiteral("/sbin/launchd");
   if (parser.isSet(QStringLiteral("setup")) || (noSystem && !parser.isSet(QStringLiteral("no-start")) && o.grab.isEmpty()))
-    QTimer::singleShot(0, &window, [&window] { window.setup(); });
+    QTimer::singleShot(0, &window, [&window, noSystem, &o] {
+      if (!window.setup() && noSystem && o.shutdownOnClose) window.close();
+    });
   else if (!parser.isSet(QStringLiteral("no-start"))) window.startKernel();
   const QStringList drops = parser.values(QStringLiteral("test-drop"));
   if (!drops.isEmpty()) QTimer::singleShot(1000, &window, [&window, drops] { window.dropFiles(drops); });

@@ -31,4 +31,7 @@ install -m755 scripts/{pc-inventory.py,host-connectivity.py,disk-images.py} buil
 if [[ ${1:-} == --dual ]]; then
     scripts/build-dual.sh
 fi
+if [[ -n ${MACSDK:-} ]]; then
+    scripts/build-desktop.sh
+fi
 echo "Built. Run scripts/install-desktop.py to add the launcher."
